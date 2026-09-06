@@ -293,7 +293,7 @@ export async function startPhoneOtp(req: Request, res: Response) {
     const code = generateOtp();
     // Send first — only store the code once WhatsApp has accepted the message.
     await sendWhatsappOtp(e164, code);
-    saveOtp(e164, code);
+    await saveOtp(e164, code);
     return res.json({
       ok: true,
       mock: false,
@@ -332,7 +332,7 @@ export async function startPhoneOtp(req: Request, res: Response) {
     // Send first — only store the code once Twilio has accepted the SMS, so a
     // failed send never leaves a code the user can't receive.
     await sendSms(e164, `${code} is your CONROY verification code. It expires in 1 minute.`);
-    saveOtp(e164, code);
+    await saveOtp(e164, code);
     return res.json({
       ok: true,
       mock: false,
@@ -401,7 +401,7 @@ export async function verifyPhoneOtp(req: Request, res: Response) {
   // checkOtp() is channel-agnostic — it just validates whatever code
   // saveOtp() stored, regardless of which channel sent it.
   if (whatsappConfigured || twilioConfigured) {
-    const result = checkOtp(e164, code);
+    const result = await checkOtp(e164, code);
     if (!result.ok) throw new ApiError(401, result.reason ?? "Invalid code.");
     await finalizeAuth(e164, { mode, email: email || undefined, fullName });
     return res.json({

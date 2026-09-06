@@ -1,6 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import { asyncHandler } from "../middleware/asyncHandler.js";
+import { sharedRateLimit } from "../middleware/rateLimit.js";
 import { requireAdmin } from "../middleware/adminAuth.js";
 import { getSettings, updateSettings } from "../controllers/settings.controller.js";
 import {
@@ -169,14 +170,22 @@ router.post("/wishlist/toggle", asyncHandler(toggleLike));
 router.get("/wishlist", asyncHandler(listLikes));
 
 // Orders
-router.post("/orders", asyncHandler(createOrder));
+router.post(
+  "/orders",
+  sharedRateLimit({ bucket: "order-create", windowSeconds: 60, max: 10 }),
+  asyncHandler(createOrder),
+);
 router.get("/orders", asyncHandler(listOrdersByPhone));
 router.get("/orders/:id", asyncHandler(getOrder));
 // Customer-initiated cancellation of an eligible order.
 router.patch("/orders/:id/cancel", asyncHandler(cancelOrder));
 
 // Payments (Razorpay online checkout: create order → verify signature → place)
-router.post("/payments/razorpay/order", asyncHandler(createPaymentOrder));
+router.post(
+  "/payments/razorpay/order",
+  sharedRateLimit({ bucket: "payment-create", windowSeconds: 60, max: 15 }),
+  asyncHandler(createPaymentOrder),
+);
 router.post("/payments/razorpay/verify", asyncHandler(verifyPayment));
 
 // Returns / replacements (child records under an order)
@@ -194,8 +203,21 @@ router.post("/offers/apply", asyncHandler(applyOffer));
 router.get("/auth/me", asyncHandler(me));
 
 // Phone OTP login
-router.post("/auth/phone/start", asyncHandler(startPhoneOtp));
-router.post("/auth/phone/verify", asyncHandler(verifyPhoneOtp));
+router.post(
+  "/auth/phone/start",
+  sharedRateLimit({
+    bucket: "otp-start",
+    windowSeconds: 600,
+    max: 5,
+    message: "Too many verification codes requested. Please wait a few minutes.",
+  }),
+  asyncHandler(startPhoneOtp),
+);
+router.post(
+  "/auth/phone/verify",
+  sharedRateLimit({ bucket: "otp-verify", windowSeconds: 600, max: 15 }),
+  asyncHandler(verifyPhoneOtp),
+);
 router.patch("/auth/profile", asyncHandler(updateProfileName));
 
 // Admin — everything under /admin requires the admin key (x-admin-key header).

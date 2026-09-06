@@ -23,6 +23,13 @@ export interface RazorpayOrder {
  * @param currency    ISO currency (INR)
  * @param receipt     our internal reference (shown in the Razorpay dashboard)
  */
+/**
+ * Deadline for a Razorpay call. Comfortably above a normal response and well
+ * inside the platform request budget, so a slow gateway fails fast enough for
+ * the shopper to retry rather than sitting on a spinner.
+ */
+const REQUEST_TIMEOUT_MS = 15_000;
+
 export async function createRazorpayOrder(
   amountInInr: number,
   currency: string,
@@ -30,19 +37,39 @@ export async function createRazorpayOrder(
 ): Promise<RazorpayOrder> {
   const auth = Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString("base64");
 
-  const res = await fetch(`${RAZORPAY_API}/orders`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${auth}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      amount: Math.round(amountInInr * 100), // rupees → paise
-      currency,
-      receipt,
-      payment_capture: 1, // auto-capture on success
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${RAZORPAY_API}/orders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount: Math.round(amountInInr * 100), // rupees → paise
+        currency,
+        receipt,
+        payment_capture: 1, // auto-capture on success
+      }),
+      /*
+       * Without a deadline this request can hang for as long as the platform
+       * allows, holding a checkout function open until it is killed — the
+       * shopper waits, and nothing records why. An abort surfaces as a 504 the
+       * customer can act on by retrying.
+       */
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    // Never leave the caller unsure whether an order was created: this branch
+    // means the request did not complete, so no Razorpay order exists.
+    const timedOut = err instanceof Error && err.name === "TimeoutError";
+    throw new ApiError(
+      504,
+      timedOut
+        ? "Razorpay did not respond in time. Please try again."
+        : "Could not reach Razorpay. Please try again.",
+    );
+  }
 
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
