@@ -9,15 +9,26 @@ import { stopShipmentsForOrder, markShipmentsCancelled } from "../lib/shipping/s
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
+import { env } from "../config/env.js";
+import { ownsRecord } from "../middleware/customerAuth.js";
 
 /**
- * POST /api/orders — creates an order; prices are resolved server-side.
- * Online payments now flow through /api/payments/razorpay (create → verify),
- * so this endpoint is primarily for Cash on Delivery. An "online" order that
- * reaches here (e.g. demo mode with no Razorpay keys) is recorded as paid.
+ * POST /api/orders — creates a Cash on Delivery order; prices are resolved
+ * server-side.
+ *
+ * Online orders are created ONLY from a verified Razorpay payment
+ * (/api/payments/razorpay/verify, its webhook, or reconciliation). This
+ * endpoint used to record any non-COD order as "paid" with no payment at all,
+ * which the courier then shipped as prepaid. "online" is now refused, except
+ * in an explicitly enabled local demo (PAYMENTS_ALLOW_DEMO_CHECKOUT, which is
+ * forbidden in production) — and even then the order carries no payment
+ * reference, so the shipping gate will not ship it.
  */
 export async function createOrder(req: Request, res: Response) {
   const input = createOrderSchema.parse(req.body);
+  if (input.paymentMethod !== "cod" && !env.demoCheckoutAllowed) {
+    throw new ApiError(400, "Online orders must be paid through checkout. Please try again or choose Cash on Delivery.");
+  }
 
   const cart = await resolveCart(input.items);
   // Re-apply the active offer server-side (never trust a client-sent discount).
@@ -248,6 +259,8 @@ export async function getOrder(req: Request, res: Response) {
 
   if (error) throw new ApiError(500, error.message);
   if (!data) throw new ApiError(404, `Order not found: ${id}`);
+  // Someone else's order is indistinguishable from a missing one.
+  if (!ownsRecord(req, data.phone as string | null)) throw new ApiError(404, `Order not found: ${id}`);
   // Deleted orders are invisible to the shopper, not merely hidden from lists.
   if ((await softDeleteReady()) && data.deleted_at) {
     throw new ApiError(404, `Order not found: ${id}`);

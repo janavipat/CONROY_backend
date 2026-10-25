@@ -3,15 +3,17 @@ import multer from "multer";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { sharedRateLimit } from "../middleware/rateLimit.js";
 import { requireAdmin } from "../middleware/adminAuth.js";
+import { requireCustomer } from "../middleware/customerAuth.js";
 import { getSettings, updateSettings } from "../controllers/settings.controller.js";
 import {
   createShipmentAction,
   getShipmentForOrder,
   trackShipmentForOrder,
   drainShipmentJobs,
+  checkServiceabilityAction,
 } from "../controllers/shipping.controller.js";
 import { runShipmentJobs } from "../controllers/jobs.controller.js";
-import { delhiveryWebhook } from "../controllers/webhooks.controller.js";
+import { delhiveryWebhook, courierEventsWebhook } from "../controllers/webhooks.controller.js";
 import { submitChat, listChat, setChatStatus, deleteChat } from "../controllers/chat.controller.js";
 import {
   listNotifications,
@@ -67,7 +69,7 @@ import {
   getOrder,
   listOrdersByPhone,
 } from "../controllers/orders.controller.js";
-import { createPaymentOrder, verifyPayment } from "../controllers/payments.controller.js";
+import { createPaymentOrder, verifyPayment, razorpayWebhook } from "../controllers/payments.controller.js";
 import { createReturn, listReturnsByPhone } from "../controllers/returns.controller.js";
 import {
   applyOffer,
@@ -144,11 +146,12 @@ router.get("/settings", asyncHandler(getSettings));
 router.post("/chat", asyncHandler(submitChat));
 
 // Saved delivery addresses (per customer, keyed by phone)
-router.get("/addresses", asyncHandler(listAddresses));
-router.post("/addresses", asyncHandler(createAddress));
-router.patch("/addresses/:id", asyncHandler(updateAddress));
-router.post("/addresses/:id/default", asyncHandler(setDefaultAddress));
-router.delete("/addresses/:id", asyncHandler(deleteAddress));
+// Customer address book — identity comes from the signed session.
+router.get("/addresses", requireCustomer("query.phone"), asyncHandler(listAddresses));
+router.post("/addresses", requireCustomer("body.customerPhone"), asyncHandler(createAddress));
+router.patch("/addresses/:id", requireCustomer("body.customerPhone"), asyncHandler(updateAddress));
+router.post("/addresses/:id/default", requireCustomer("body.customerPhone"), asyncHandler(setDefaultAddress));
+router.delete("/addresses/:id", requireCustomer("query.phone", "body.customerPhone"), asyncHandler(deleteAddress));
 
 // Cron entrypoint — protected by CRON_SECRET (checked inside the handler,
 // not requireAdmin, since Vercel Cron authenticates differently). GET, not
@@ -157,6 +160,11 @@ router.get("/jobs/shipment/run", asyncHandler(runShipmentJobs));
 
 // Delhivery webhook — the path token is the auth (checked inside the handler).
 router.post("/webhooks/delhivery/:token", asyncHandler(delhiveryWebhook));
+// Shiprocket tracking webhook. Path deliberately avoids "sr", "kr",
+// "shiprocket" and "kartrocket", which Shiprocket refuses in webhook URLs.
+router.post("/webhooks/courier/ship-events", asyncHandler(courierEventsWebhook));
+// Razorpay payment webhook (payment.captured / order.paid / payment.failed).
+router.post("/webhooks/razorpay", asyncHandler(razorpayWebhook));
 
 // Analytics — public heartbeat from storefront visitors (live-visitor tracking)
 router.post("/track", asyncHandler(trackVisit));
@@ -173,24 +181,31 @@ router.get("/wishlist", asyncHandler(listLikes));
 router.post(
   "/orders",
   sharedRateLimit({ bucket: "order-create", windowSeconds: 60, max: 10 }),
+  requireCustomer("body.phone"),
   asyncHandler(createOrder),
 );
-router.get("/orders", asyncHandler(listOrdersByPhone));
-router.get("/orders/:id", asyncHandler(getOrder));
+router.get("/orders", requireCustomer("query.phone"), asyncHandler(listOrdersByPhone));
+router.get("/orders/:id", requireCustomer(), asyncHandler(getOrder));
 // Customer-initiated cancellation of an eligible order.
-router.patch("/orders/:id/cancel", asyncHandler(cancelOrder));
+router.patch("/orders/:id/cancel", requireCustomer("body.phone"), asyncHandler(cancelOrder));
 
 // Payments (Razorpay online checkout: create order → verify signature → place)
 router.post(
   "/payments/razorpay/order",
   sharedRateLimit({ bucket: "payment-create", windowSeconds: 60, max: 15 }),
+  requireCustomer("body.phone"),
   asyncHandler(createPaymentOrder),
 );
-router.post("/payments/razorpay/verify", asyncHandler(verifyPayment));
+router.post(
+  "/payments/razorpay/verify",
+  sharedRateLimit({ bucket: "payment-verify", windowSeconds: 60, max: 20 }),
+  requireCustomer("body.phone"),
+  asyncHandler(verifyPayment),
+);
 
 // Returns / replacements (child records under an order)
-router.post("/returns", asyncHandler(createReturn));
-router.get("/returns", asyncHandler(listReturnsByPhone));
+router.post("/returns", requireCustomer(), asyncHandler(createReturn));
+router.get("/returns", requireCustomer("query.phone"), asyncHandler(listReturnsByPhone));
 
 // Offers — public: the active offer (for the announcement bar + promo popup)
 router.get("/offers/active", asyncHandler(getActiveOfferPublic));
@@ -218,7 +233,7 @@ router.post(
   sharedRateLimit({ bucket: "otp-verify", windowSeconds: 600, max: 15 }),
   asyncHandler(verifyPhoneOtp),
 );
-router.patch("/auth/profile", asyncHandler(updateProfileName));
+router.patch("/auth/profile", requireCustomer("body.phone"), asyncHandler(updateProfileName));
 
 // Admin — everything under /admin requires the admin key (x-admin-key header).
 router.use("/admin", requireAdmin);
@@ -271,6 +286,7 @@ router.delete("/admin/orders/:id/permanent", asyncHandler(purgeAdminOrder));
 router.get("/admin/orders/:id/notifications", asyncHandler(orderWhatsappLog));
 router.get("/admin/orders/:orderId/shipment", asyncHandler(getShipmentForOrder));
 router.get("/admin/orders/:orderId/shipment/track", asyncHandler(trackShipmentForOrder));
+router.get("/admin/shipping/serviceability", asyncHandler(checkServiceabilityAction));
 router.post("/admin/shipments/drain", asyncHandler(drainShipmentJobs));
 router.post("/admin/orders/:orderId/shipment", asyncHandler(createShipmentAction));
 router.get("/admin/customers", asyncHandler(listCustomers));

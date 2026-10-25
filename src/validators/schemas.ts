@@ -51,7 +51,10 @@ export const createOrderSchema = z.object({
   phone: z.string().max(40).optional(),
   shippingAddress: z.string().max(1000).optional(),
   shipAddress: shipAddressSchema.optional(),
-  paymentMethod: z.enum(["online", "cod"]).default("online"),
+  // No default: an order that doesn't say how it's paid is refused. "online"
+  // is only honoured in demo mode — real online orders come from verified
+  // Razorpay payments (POST /payments/razorpay/verify), never from here.
+  paymentMethod: z.enum(["online", "cod"]),
   code: z.string().max(40).optional(),
   items: z.array(orderItemSchema).min(1, "An order needs at least one item"),
 });
@@ -124,6 +127,13 @@ export const updateReturnStatusSchema = z.object({
 export const razorpayOrderSchema = z.object({
   items: z.array(orderItemSchema).min(1, "An order needs at least one item"),
   code: z.string().max(40).optional(),
+  // Optional contact/delivery details, captured with the payment intent so a
+  // payment confirmed by webhook (browser closed) still has its address.
+  email: optionalEmail,
+  fullName: z.string().min(1).max(160).optional(),
+  phone: z.string().max(40).optional(),
+  shippingAddress: z.string().max(1000).optional(),
+  shipAddress: shipAddressSchema.optional(),
 });
 
 // Razorpay: verify a completed payment and place the order. Includes the same
@@ -135,7 +145,9 @@ export const razorpayVerifySchema = z.object({
   phone: z.string().max(40).optional(),
   shippingAddress: z.string().max(1000).optional(),
   shipAddress: shipAddressSchema.optional(),
-  items: z.array(orderItemSchema).min(1, "An order needs at least one item"),
+  // Accepted for compatibility with the current frontend but IGNORED: the
+  // order is built from the payment intent recorded when payment started.
+  items: z.array(orderItemSchema).optional(),
   code: z.string().max(40).optional(),
   razorpayOrderId: z.string().min(1),
   razorpayPaymentId: z.string().min(1),

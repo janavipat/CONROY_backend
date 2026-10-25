@@ -74,8 +74,23 @@ const EnvSchema = z.object({
   // Razorpay (online payments). Both keys are needed for live checkout; unset →
   // the storefront falls back to free demo checkout. KEY_SECRET is SECRET —
   // server-side only (never expose it to the frontend). KEY_ID is public.
-  RAZORPAY_KEY_ID: z.string().default(""),
-  RAZORPAY_KEY_SECRET: z.string().default(""),
+  // Trimmed: a trailing newline pasted into a dashboard silently breaks the
+  // HMAC signature check while Basic auth keeps working (see staging 6a3b543).
+  RAZORPAY_KEY_ID: z.string().trim().default(""),
+  RAZORPAY_KEY_SECRET: z.string().trim().default(""),
+  // Razorpay Dashboard → Webhooks → secret. Verifies X-Razorpay-Signature on
+  // POST /api/webhooks/razorpay. Unset → the webhook rejects every call.
+  RAZORPAY_WEBHOOK_SECRET: z.string().trim().default(""),
+  // Lets POST /api/orders record an "online" order WITHOUT a payment. Only for
+  // local demos with no Razorpay keys; never enable in production.
+  PAYMENTS_ALLOW_DEMO_CHECKOUT: z.enum(["true", "false"]).default("false"),
+
+  // Signed customer sessions (issued on OTP verification). Required for the
+  // customer order/return/address endpoints when CUSTOMER_AUTH_REQUIRED=true.
+  CUSTOMER_SESSION_SECRET: z.string().trim().default(""),
+  CUSTOMER_SESSION_TTL_DAYS: z.coerce.number().int().positive().default(30),
+  // "false" restores the legacy phone-only behaviour (rollback switch).
+  CUSTOMER_AUTH_REQUIRED: z.enum(["true", "false"]).default("true"),
 
   // SMTP (welcome/transactional email). Unset → emails are logged, not sent.
   SMTP_HOST: z.string().default(""),
@@ -113,6 +128,42 @@ const EnvSchema = z.object({
   // this env var is set — used to verify /api/jobs/shipment/run isn't being
   // hit by anyone else.
   CRON_SECRET: z.string().default(""),
+
+  // ─── Shipping provider selection ───────────────────────────────────────
+  // Courier for NEW shipments only. Existing shipments always stay with the
+  // provider recorded on their row. Default keeps today's behaviour.
+  SHIPPING_PROVIDER_DEFAULT: z.enum(["delhivery", "shiprocket"]).default("delhivery"),
+  // Package used when products don't carry dimensions: "LxWxH" in cm.
+  SHIPPING_DEFAULT_PACKAGE_CM: z.string().default("32x26x6"),
+  // Per-unit weight used when a product has no weight_g (existing behaviour).
+  SHIPPING_FALLBACK_ITEM_WEIGHT_G: z.coerce.number().int().positive().default(650),
+  // Couriers that require a billing email get this when the shopper gave none.
+  SHIPPING_FALLBACK_EMAIL: z.string().default(""),
+
+  // ─── Shiprocket ────────────────────────────────────────────────────────
+  // off  → provider disabled (default)
+  // mock → in-process fake API, no network — development and tests
+  // live → real API; BOOKING additionally needs SHIPROCKET_LIVE_BOOKING_ENABLED
+  SHIPROCKET_MODE: z.enum(["off", "mock", "live"]).default("off"),
+  // Second, independent switch for anything that creates/cancels a real
+  // shipment. Read-only calls (tracking, serviceability) don't need it.
+  SHIPROCKET_LIVE_BOOKING_ENABLED: z.enum(["true", "false"]).default("false"),
+  SHIPROCKET_API_URL: z.string().trim().default("https://apiv2.shiprocket.in"),
+  // API user (Settings → API → Add New API User) — not the main panel login.
+  SHIPROCKET_API_EMAIL: z.string().trim().default(""),
+  SHIPROCKET_API_PASSWORD: z.string().trim().default(""),
+  // Exact pickup-location nickname registered in the Shiprocket panel.
+  SHIPROCKET_PICKUP_LOCATION: z.string().trim().default(""),
+  SHIPROCKET_PICKUP_PINCODE: z.string().trim().default(""),
+  SHIPROCKET_CHANNEL_ID: z.string().trim().default(""),
+  // Sent by Shiprocket as the x-api-key header on tracking webhooks.
+  SHIPROCKET_WEBHOOK_TOKEN: z.string().trim().default(""),
+  // recommended | cheapest | fastest | fixed (fixed uses SHIPROCKET_COURIER_ID)
+  SHIPROCKET_COURIER_POLICY: z.enum(["recommended", "cheapest", "fastest", "fixed"]).default("recommended"),
+  SHIPROCKET_COURIER_ID: z.string().trim().default(""),
+  // Public tracking page; {awb} is replaced. Unverified — confirm with Shiprocket.
+  SHIPROCKET_TRACKING_URL_TEMPLATE: z.string().default("https://shiprocket.co/tracking/{awb}"),
+  DELHIVERY_TRACKING_URL_TEMPLATE: z.string().default("https://www.delhivery.com/track/package/{awb}"),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
@@ -150,6 +201,21 @@ if (!parsed.data.ADMIN_KEY) {
   console.warn("⚠️  ADMIN_KEY is not set — the /admin API is OPEN. Set it before deploying.\n");
 }
 
+if (parsed.data.CUSTOMER_AUTH_REQUIRED === "true" && !parsed.data.CUSTOMER_SESSION_SECRET) {
+  console.warn(
+    "⚠️  CUSTOMER_SESSION_SECRET is not set — customer order/return/address endpoints will refuse every request.\n",
+  );
+}
+
+if (parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true" && parsed.data.NODE_ENV === "production") {
+  console.error("❌ PAYMENTS_ALLOW_DEMO_CHECKOUT=true is not allowed in production.");
+  process.exit(1);
+}
+
+if (parsed.data.SHIPPING_PROVIDER_DEFAULT === "shiprocket" && parsed.data.SHIPROCKET_MODE === "off") {
+  console.warn("⚠️  SHIPPING_PROVIDER_DEFAULT=shiprocket but SHIPROCKET_MODE=off — new shipments will fail.\n");
+}
+
 export const env = {
   ...parsed.data,
   // Fall back to harmless placeholders so the Supabase client can be created
@@ -163,4 +229,8 @@ export const env = {
   // OTP is sent either directly via Twilio (TWILIO_* set) or by Supabase phone
   // auth. Force mock OTP unless a real provider is configured, or OTP_MOCK≠false.
   otpMock: parsed.data.OTP_MOCK !== "false" || !realOtpProvider,
+  customerAuthRequired: parsed.data.CUSTOMER_AUTH_REQUIRED === "true",
+  demoCheckoutAllowed: parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true",
+  shiprocketLiveBookingAllowed:
+    parsed.data.SHIPROCKET_MODE === "live" && parsed.data.SHIPROCKET_LIVE_BOOKING_ENABLED === "true",
 };

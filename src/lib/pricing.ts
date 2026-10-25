@@ -2,6 +2,8 @@ import { supabaseAdmin } from "./supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { enqueueCreateShipmentJob, fireShipmentJobNow } from "../services/shipping/jobs.js";
 import { notifyOrderEvent } from "./orderNotifications.js";
+import { writeWithOptionalColumns } from "./dbCompat.js";
+import { deriveSku } from "./shipping/package.js";
 
 /**
  * How long checkout will wait for the courier before handing the shipment
@@ -40,6 +42,11 @@ export interface OrderLineItem {
   fit: string;
   price: number;
   quantity: number;
+  /**
+   * Courier SKU, snapshotted when the order is placed: the product's own SKU
+   * if it has one, otherwise "<handle>-<size>". Optional column (shipping-v2.sql).
+   */
+  sku?: string;
 }
 
 export interface ResolvedCart {
@@ -64,7 +71,7 @@ export async function resolveCart(items: CartInput[]): Promise<ResolvedCart> {
   const handles = [...new Set(items.map((i) => i.productHandle))];
   const { data: products, error } = await supabaseAdmin
     .from("products")
-    .select("handle, title, fit, price, currency, sizes")
+    .select("handle, title, fit, price, currency, sizes, sku")
     .in("handle", handles);
   if (error) throw new ApiError(500, error.message);
 
@@ -83,6 +90,7 @@ export async function resolveCart(items: CartInput[]): Promise<ResolvedCart> {
       fit: product.fit as string,
       price: product.price as number,
       quantity: item.quantity,
+      sku: deriveSku(product.sku as string | null | undefined, item.productHandle, item.size),
     };
   });
 
@@ -151,33 +159,36 @@ export async function persistOrder(params: {
       subtotal: cart.subtotal,
       currency: cart.currency,
       status: params.status,
+      /*
+       * Payment references go in with the order itself, not in a later
+       * best-effort update: the unique index on razorpay_payment_id
+       * (payments-hardening.sql) is what makes a replayed verification unable
+       * to create a second order, and it can only do that at insert time.
+       */
+      ...(params.payment
+        ? {
+            payment_provider: params.payment.provider,
+            razorpay_order_id: params.payment.razorpay_order_id ?? null,
+            razorpay_payment_id: params.payment.razorpay_payment_id ?? null,
+          }
+        : {}),
     })
     .select()
     .single();
-  if (oErr) throw new ApiError(500, oErr.message);
+  if (oErr) {
+    // 23505: this payment already produced an order (see confirmRazorpayPayment).
+    if (oErr.code === "23505") throw new ApiError(409, "This payment has already been used for an order.", { code: "DUPLICATE_PAYMENT" });
+    throw new ApiError(500, oErr.message);
+  }
 
-  const { error: iErr } = await supabaseAdmin
-    .from("order_items")
-    .insert(cart.lineItems.map((li) => ({ ...li, order_id: order.id })));
+  const { error: iErr } = await writeWithOptionalColumns(
+    cart.lineItems.map((li) => ({ ...li, order_id: order.id as string }) as Record<string, unknown>),
+    ["sku"],
+    (rows) => supabaseAdmin.from("order_items").insert(rows),
+  );
   if (iErr) {
     await supabaseAdmin.from("orders").delete().eq("id", order.id);
     throw new ApiError(500, iErr.message);
-  }
-
-  // Best-effort: store the payment reference. Silently ignored if the payment
-  // columns don't exist yet (user hasn't run payments.sql).
-  if (params.payment) {
-    const { error: payErr } = await supabaseAdmin
-      .from("orders")
-      .update({
-        payment_provider: params.payment.provider,
-        razorpay_order_id: params.payment.razorpay_order_id ?? null,
-        razorpay_payment_id: params.payment.razorpay_payment_id ?? null,
-      })
-      .eq("id", order.id);
-    if (payErr) {
-      console.warn("Payment reference not stored (run payments.sql):", payErr.message);
-    }
   }
 
   // Best-effort: store the structured address. Ignored if shipping.sql not run

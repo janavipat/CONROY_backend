@@ -12,17 +12,33 @@ import { twilioConfigured, sendSms } from "../lib/twilio.js";
 import { whatsappConfigured, sendWhatsappOtp } from "../lib/whatsapp.js";
 import { generateOtp, saveOtp, checkOtp } from "../lib/otpStore.js";
 import {
+  bearerToken,
+  customerSessionsConfigured,
+  issueCustomerSession,
+  verifyCustomerSession,
+} from "../lib/customerSession.js";
+import {
   // registerSchema, loginSchema — unused while register()/login() are commented out below.
   phoneStartSchema,
   phoneVerifySchema,
   updateNameSchema,
 } from "../validators/schemas.js";
 
-/** Builds a lightweight session for a verified phone number. */
+/**
+ * The access token for a verified phone number: a signed customer session
+ * when CUSTOMER_SESSION_SECRET is set (required for the customer order,
+ * return and address endpoints), otherwise the legacy opaque value.
+ */
+function accessTokenFor(e164: string, fallback?: string): string {
+  if (customerSessionsConfigured()) return issueCustomerSession(e164);
+  return fallback ?? crypto.randomUUID();
+}
+
+/** Builds a session for a verified phone number. */
 function phoneSession(e164: string, name?: string | null) {
   return {
     user: { id: e164, phone: e164, name: name || null },
-    session: { access_token: crypto.randomUUID(), token_type: "bearer" },
+    session: { access_token: accessTokenFor(e164), token_type: "bearer" },
   };
 }
 
@@ -236,8 +252,14 @@ function toE164(raw: string): string {
 
 /** GET /api/auth/me — returns the user for a Bearer access token. */
 export async function me(req: Request, res: Response) {
-  const token = req.headers.authorization?.replace(/^Bearer\s+/i, "");
+  const token = bearerToken(req.headers.authorization);
   if (!token) throw new ApiError(401, "Missing bearer token");
+
+  // A signed customer session (issued by the phone OTP flow).
+  const claims = verifyCustomerSession(token);
+  if (claims) {
+    return res.json({ ok: true, data: { id: claims.phone, phone: claims.phone } });
+  }
 
   const { data, error } = await supabaseAnon.auth.getUser(token);
   if (error) throw new ApiError(401, error.message);
@@ -432,7 +454,8 @@ export async function verifyPhoneOtp(req: Request, res: Response) {
         name: await storedName(e164),
       },
       session: {
-        access_token: data.session?.access_token ?? crypto.randomUUID(),
+        // Our own signed session, so the customer endpoints can verify it.
+        access_token: accessTokenFor(e164, data.session?.access_token),
         token_type: "bearer",
       },
     },

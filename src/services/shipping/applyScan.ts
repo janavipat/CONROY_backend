@@ -1,6 +1,8 @@
 import { supabaseAdmin } from "../../lib/supabase.js";
 import type { NormalizedShipmentEvent } from "../../lib/shipping/provider.js";
 import { eventForFulfillmentStatus, notifyOrderEvent } from "../../lib/orderNotifications.js";
+import type { ProviderName } from "../../lib/shipping/provider.js";
+import { writeWithOptionalColumns } from "../../lib/dbCompat.js";
 
 /**
  * Mirrors status-map.ts's ranks, but keyed by the fulfillment_status STRING
@@ -39,25 +41,37 @@ export interface ApplyScanResult {
  * shipment_events or moves fulfillment_status from a courier event, so the
  * monotonic guarantee holds regardless of which path an event arrived by.
  */
-export async function applyScan(event: NormalizedShipmentEvent): Promise<ApplyScanResult> {
+export async function applyScan(
+  event: NormalizedShipmentEvent,
+  /** The courier the event came from. Matches only that courier's shipment. */
+  provider: ProviderName = "delhivery",
+): Promise<ApplyScanResult> {
   const { data: shipment } = await supabaseAdmin
     .from("shipments")
     .select("id, order_id")
     .eq("waybill", event.waybill)
+    .eq("provider", provider)
     .maybeSingle();
 
   // Persist the raw scan first — evidence for disputes/support regardless of
-  // whether we can act on it. Dedup constraint: unique(waybill, status, occurred_at).
-  const { error: insErr } = await supabaseAdmin.from("shipment_events").insert({
-    shipment_id: shipment?.id ?? null,
-    waybill: event.waybill,
-    status: event.status,
-    status_type: event.statusType ?? null,
-    location: event.location ?? null,
-    remark: event.remark ?? null,
-    occurred_at: event.occurredAt,
-    payload: event.payload,
-  });
+  // whether we can act on it. Dedup constraint: unique(waybill, status, occurred_at),
+  // plus (provider, waybill, status_code, occurred_at) once shipping-v2.sql is applied.
+  const { error: insErr } = await writeWithOptionalColumns(
+    {
+      shipment_id: shipment?.id ?? null,
+      waybill: event.waybill,
+      status: event.status,
+      status_type: event.statusType ?? null,
+      location: event.location ?? null,
+      remark: event.remark ?? null,
+      occurred_at: event.occurredAt,
+      payload: event.payload,
+      provider,
+      status_code: event.statusCode ?? null,
+    } as Record<string, unknown>,
+    ["provider", "status_code"],
+    (row) => supabaseAdmin.from("shipment_events").insert(row),
+  );
   if (insErr) {
     if (insErr.code === "23505") return { applied: false, deduped: true, unmatched: false };
     throw new Error(insErr.message);
@@ -79,14 +93,24 @@ export async function applyScan(event: NormalizedShipmentEvent): Promise<ApplySc
     .select("fulfillment_status")
     .eq("id", shipment.order_id)
     .maybeSingle();
-  const currentRank = FULFILLMENT_RANK[(order?.fulfillment_status as string) ?? ""] ?? 0;
+  const currentStatus = (order?.fulfillment_status as string) ?? "Pending";
+  const currentRank = FULFILLMENT_RANK[currentStatus] ?? 0;
 
   // The monotonic guarantee: events arrive out of order (e.g. an In Transit
   // scan landing after Delivered) — never let a lower-rank event undo a
   // higher-rank one that already landed.
   if (event.rank < currentRank) return { applied: false, deduped: false, unmatched: false };
 
-  await supabaseAdmin.from("orders").update({ fulfillment_status: event.internalStatus }).eq("id", shipment.order_id);
+  // Compare-and-set: only if nobody moved the order since we read it, so two
+  // webhooks racing can't let the lower-ranked one land last.
+  const { data: moved } = await supabaseAdmin
+    .from("orders")
+    .update({ fulfillment_status: event.internalStatus })
+    .eq("id", shipment.order_id)
+    .eq("fulfillment_status", currentStatus)
+    .select("id")
+    .maybeSingle();
+  if (!moved) return { applied: false, deduped: false, unmatched: false };
 
   // Tell the customer, but only about states they care about — Shipped, Out For
   // Delivery, Delivered. Reached only on a real forward move (every early

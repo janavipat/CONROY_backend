@@ -1,0 +1,68 @@
+/**
+ * Test environment. MUST be the first import of every test file.
+ *
+ * The repository still tracks a `.env` with real credentials (see the security
+ * plan). dotenv never overrides a variable that is already set, so every key
+ * named in that file is set here first — to a fake value or to "" — which
+ * guarantees no real credential is ever loaded by a test run.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+const fakes: Record<string, string> = {
+  NODE_ENV: "test",
+  SUPABASE_URL: "https://fake-project.supabase.test",
+  SUPABASE_ANON_KEY: "fake-anon",
+  SUPABASE_SERVICE_ROLE_KEY: "fake-service",
+  ADMIN_KEY: "test-admin-key",
+  CORS_ORIGINS: "http://localhost:3000",
+  OTP_MOCK: "true",
+  OTP_TEST_CODE: "000000",
+  // Non-secret settings named in the committed .env: blanking them would
+  // replace their defaults with "", so they get their normal values.
+  OTP_DEFAULT_COUNTRY_CODE: "+91",
+  PORT: "4000",
+  SMTP_PORT: "587",
+  MSG91_OTP_LENGTH: "6",
+  MSG91_OTP_EXPIRY_MIN: "10",
+  FIREBASE_MAIL_COLLECTION: "mail",
+  WHATSAPP_TEMPLATE_LANG: "en_US",
+  WHATSAPP_OTP_BUTTON: "true",
+  RAZORPAY_KEY_ID: "rzp_test_fake",
+  RAZORPAY_KEY_SECRET: "test_key_secret",
+  RAZORPAY_WEBHOOK_SECRET: "test_webhook_secret",
+  CUSTOMER_SESSION_SECRET: "test-customer-session-secret",
+  CUSTOMER_AUTH_REQUIRED: "true",
+  PAYMENTS_ALLOW_DEMO_CHECKOUT: "false",
+  DELHIVERY_API_URL: "https://delhivery.test",
+  DELHIVERY_API_TOKEN: "fake-delhivery-token",
+  DELHIVERY_CLIENT_NAME: "CONROY",
+  DELHIVERY_PICKUP_LOCATION: "CONROY-WH",
+  DELHIVERY_WEBHOOK_TOKEN: "dl-hook-token",
+  CRON_SECRET: "cron-test",
+  SHIPPING_PROVIDER_DEFAULT: "delhivery",
+  SHIPPING_FALLBACK_EMAIL: "orders@conroy.test",
+  SHIPROCKET_MODE: "mock",
+  SHIPROCKET_LIVE_BOOKING_ENABLED: "false",
+  SHIPROCKET_API_URL: "https://shiprocket-api.test",
+  SHIPROCKET_API_EMAIL: "api-user@conroy.test",
+  SHIPROCKET_API_PASSWORD: "fake-password",
+  SHIPROCKET_PICKUP_LOCATION: "Primary",
+  SHIPROCKET_PICKUP_PINCODE: "380015",
+  SHIPROCKET_WEBHOOK_TOKEN: "sr-hook-token",
+  SHIPROCKET_COURIER_POLICY: "recommended",
+};
+
+/** Applies the test environment, with per-file overrides. */
+export function applyTestEnv(overrides: Record<string, string> = {}): void {
+  const committed = path.resolve(process.cwd(), ".env");
+  if (fs.existsSync(committed)) {
+    for (const line of fs.readFileSync(committed, "utf8").split(/\r?\n/)) {
+      const key = line.match(/^\s*([A-Z0-9_]+)\s*=/)?.[1];
+      if (key) process.env[key] = "";
+    }
+  }
+  for (const [k, v] of Object.entries({ ...fakes, ...overrides })) process.env[k] = v;
+}
+
+applyTestEnv(JSON.parse(process.env.TEST_ENV_OVERRIDES ?? "{}"));

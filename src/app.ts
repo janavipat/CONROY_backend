@@ -7,6 +7,13 @@ import { env } from "./config/env.js";
 import { router } from "./routes/index.js";
 import { errorHandler, notFound } from "./middleware/errors.js";
 
+declare module "express-serve-static-core" {
+  interface Request {
+    /** The exact request bytes — needed to verify signed webhooks (Razorpay). */
+    rawBody?: Buffer;
+  }
+}
+
 export function createApp() {
   const app = express();
 
@@ -19,7 +26,16 @@ export function createApp() {
   app.set("trust proxy", 1);
 
   app.use(helmet());
-  app.use(express.json({ limit: "1mb" }));
+  app.use(
+    express.json({
+      limit: "1mb",
+      // Keep the raw bytes: webhook signatures are computed over them, and
+      // re-serialising the parsed JSON would not reproduce them exactly.
+      verify: (req, _res, buf) => {
+        (req as unknown as { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
 
   // CORS — only the configured frontend origins may call the API.
   app.use(

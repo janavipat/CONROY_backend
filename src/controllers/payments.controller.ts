@@ -1,32 +1,39 @@
 import type { Request, Response } from "express";
 import { ApiError } from "../middleware/errors.js";
-import { resolveCart, persistOrder } from "../lib/pricing.js";
+import { resolveCart } from "../lib/pricing.js";
 import { computeDiscount } from "../lib/offers.js";
 import {
   razorpayConfigured,
   createRazorpayOrder,
   verifyRazorpaySignature,
+  verifyRazorpayWebhookSignature,
 } from "../lib/razorpay.js";
 import { env } from "../config/env.js";
 import { razorpayOrderSchema, razorpayVerifySchema } from "../validators/schemas.js";
+import {
+  confirmRazorpayPayment,
+  createPaymentIntent,
+  recordPaymentFailed,
+} from "../services/payments/razorpayPayments.js";
 
 /**
  * POST /api/payments/razorpay/order
- * Creates a Razorpay order for the current cart. The payable amount is resolved
- * server-side from the DB so the client can never influence what is charged.
- * Returns the public key id + Razorpay order id for the Checkout widget.
+ * Creates a Razorpay order for the current cart and records a payment intent
+ * holding the server-priced cart and exact amount. Verification later uses
+ * that record — never what the browser sends — to decide what was bought.
  *
- * When Razorpay keys aren't configured, responds with { mock: true } so the
- * frontend can fall back to the free demo checkout.
+ * When Razorpay keys aren't configured, responds with { mock: true }. The
+ * frontend's demo fallback (POST /orders as "online") is refused unless
+ * PAYMENTS_ALLOW_DEMO_CHECKOUT=true, which production forbids.
  */
 export async function createPaymentOrder(req: Request, res: Response) {
-  const { items, code } = razorpayOrderSchema.parse(req.body);
-  const cart = await resolveCart(items);
+  const input = razorpayOrderSchema.parse(req.body);
+  const cart = await resolveCart(input.items);
 
   if (cart.subtotal <= 0) throw new ApiError(400, "Order total must be greater than zero.");
 
   // Apply the active offer server-side; charge the net amount.
-  const offer = await computeDiscount(cart.lineItems, cart.subtotal, code);
+  const offer = await computeDiscount(cart.lineItems, cart.subtotal, input.code);
   const payable = Math.max(0, cart.subtotal - offer.discount);
 
   if (!razorpayConfigured) {
@@ -43,6 +50,24 @@ export async function createPaymentOrder(req: Request, res: Response) {
   const receipt = `conroy_${Date.now()}`;
   const order = await createRazorpayOrder(payable, cart.currency, receipt);
 
+  // If this fails the Razorpay order id is never returned, so nothing can be
+  // paid against an order we couldn't record.
+  await createPaymentIntent({
+    razorpayOrderId: order.id,
+    amountPaise: order.amount,
+    currency: order.currency,
+    cart,
+    discount: offer.discount,
+    offerCode: offer.code ?? null,
+    contact: {
+      email: input.email || null,
+      fullName: input.fullName ?? null,
+      phone: input.phone ?? null,
+      shippingAddress: input.shippingAddress ?? null,
+      shipAddress: input.shipAddress ?? null,
+    },
+  });
+
   res.json({
     ok: true,
     mock: false,
@@ -56,9 +81,9 @@ export async function createPaymentOrder(req: Request, res: Response) {
 
 /**
  * POST /api/payments/razorpay/verify
- * Verifies the Razorpay signature and, only if valid, persists the order as
- * paid. Prices are re-resolved server-side here too — the order that gets
- * written never trusts client-sent amounts.
+ * Checks the checkout signature, then hands over to confirmRazorpayPayment,
+ * which asks Razorpay whether the payment was captured for the stored amount
+ * and creates the order exactly once. Any `items` in the body are ignored.
  */
 export async function verifyPayment(req: Request, res: Response) {
   const input = razorpayVerifySchema.parse(req.body);
@@ -74,29 +99,83 @@ export async function verifyPayment(req: Request, res: Response) {
   });
   if (!valid) throw new ApiError(400, "Payment verification failed. Signature mismatch.");
 
-  const cart = await resolveCart(input.items);
-  const offer = await computeDiscount(cart.lineItems, cart.subtotal, input.code);
-
-  const order = await persistOrder({
-    email: input.email || "",
-    fullName: input.fullName,
-    phone: input.phone,
-    shippingAddress: input.shippingAddress,
-    shipAddress: input.shipAddress,
-    status: "paid",
-    cart,
-    discount: offer.discount,
-    offerCode: offer.code,
-    payment: {
-      provider: "razorpay",
-      razorpay_order_id: input.razorpayOrderId,
-      razorpay_payment_id: input.razorpayPaymentId,
+  const result = await confirmRazorpayPayment({
+    razorpayOrderId: input.razorpayOrderId,
+    razorpayPaymentId: input.razorpayPaymentId,
+    contactFallback: {
+      email: input.email || null,
+      fullName: input.fullName ?? null,
+      phone: input.phone ?? null,
+      shippingAddress: input.shippingAddress ?? null,
+      shipAddress: input.shipAddress ?? null,
     },
+    source: "verify",
   });
 
-  res.status(201).json({
+  res.status(result.idempotent ? 200 : 201).json({
     ok: true,
-    message: "Payment verified and order placed.",
-    data: order,
+    idempotent: result.idempotent,
+    message: result.idempotent ? "Payment already verified." : "Payment verified and order placed.",
+    data: result.order,
   });
+}
+
+interface RazorpayWebhookBody {
+  event?: string;
+  payload?: {
+    payment?: { entity?: { id?: string; order_id?: string; error_description?: string } };
+  };
+}
+
+/**
+ * POST /api/webhooks/razorpay
+ * Backstop for a payment whose browser callback never arrived. Signed with
+ * RAZORPAY_WEBHOOK_SECRET over the raw body. Retries are harmless: the
+ * confirmation is idempotent. Transient states answer 503 so Razorpay retries.
+ */
+export async function razorpayWebhook(req: Request, res: Response) {
+  const signature = req.header("x-razorpay-signature");
+  if (!verifyRazorpayWebhookSignature(req.rawBody, signature)) {
+    res.status(400).json({ ok: false, error: "Invalid signature." });
+    return;
+  }
+
+  const body = req.body as RazorpayWebhookBody;
+  const entity = body.payload?.payment?.entity;
+  const paymentId = entity?.id;
+  const razorpayOrderId = entity?.order_id;
+
+  if (!paymentId || !razorpayOrderId) {
+    res.status(200).json({ ok: true, note: "ignored: no payment entity" });
+    return;
+  }
+
+  try {
+    if (body.event === "payment.captured" || body.event === "order.paid") {
+      const result = await confirmRazorpayPayment({ razorpayOrderId, razorpayPaymentId: paymentId, source: "webhook" });
+      res.status(200).json({ ok: true, orderId: result.order.id, idempotent: result.idempotent });
+      return;
+    }
+    if (body.event === "payment.failed") {
+      await recordPaymentFailed(razorpayOrderId, entity?.error_description ?? "payment.failed");
+      res.status(200).json({ ok: true });
+      return;
+    }
+    res.status(200).json({ ok: true, note: `ignored event ${body.event}` });
+  } catch (err) {
+    const status = err instanceof ApiError ? err.status : 500;
+    // 404 = not one of ours (e.g. created before intents existed): acknowledge.
+    if (status === 404) {
+      res.status(200).json({ ok: true, note: "unknown payment order" });
+      return;
+    }
+    // 400 = verified wrong (mismatch/failed): acknowledge, it's recorded on the intent.
+    if (status === 400) {
+      res.status(200).json({ ok: true, note: (err as Error).message });
+      return;
+    }
+    // 409/5xx = try again later.
+    console.warn("Razorpay webhook will be retried:", err instanceof Error ? err.message : err);
+    res.status(503).json({ ok: false, retry: true });
+  }
 }

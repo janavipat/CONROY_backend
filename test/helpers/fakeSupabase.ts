@@ -1,0 +1,265 @@
+import crypto from "node:crypto";
+
+/**
+ * In-memory stand-in for the subset of supabase-js used by the code under
+ * test. Each operation runs synchronously when awaited, which models the
+ * atomicity of a single PostgREST request (conditional updates, unique
+ * constraints) closely enough for race tests.
+ *
+ * Can emulate an un-migrated schema: columns listed in `missingColumns` make
+ * writes fail with PostgREST's "column not found" error, and tables in
+ * `missingTables` fail like a missing relation.
+ */
+
+type Row = Record<string, unknown>;
+type PgError = { code: string; message: string };
+
+const UNIQUE: Record<string, string[][]> = {
+  shipments: [["order_id"], ["waybill"]],
+  orders: [["razorpay_payment_id"], ["razorpay_order_id"]],
+  shipment_events: [["waybill", "status", "occurred_at"]],
+  payment_intents: [["razorpay_order_id"]],
+  shipment_jobs: [["order_id", "kind"]],
+};
+
+const DEFAULTS: Record<string, () => Row> = {
+  orders: () => ({ status: "pending", fulfillment_status: "Pending", refund_status: "None", discount: 0, currency: "INR", created_at: new Date().toISOString(), deleted_at: null }),
+  shipments: () => ({ status: "pending", provider: "delhivery", created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
+  shipment_events: () => ({ received_at: new Date().toISOString() }),
+  payment_intents: () => ({ status: "created", extra_payment_ids: [], order_id: null, razorpay_payment_id: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
+  shipment_jobs: () => ({ state: "queued", attempts: 0, next_run_at: new Date().toISOString(), created_at: new Date().toISOString(), locked_at: null, last_error: null }),
+};
+
+const clone = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+
+type Filter = (r: Row) => boolean;
+
+function cmp(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+  if (a === null || a === undefined) return -1;
+  if (b === null || b === undefined) return 1;
+  return String(a) < String(b) ? -1 : 1;
+}
+
+function parseScalar(v: string): unknown {
+  if (v === "null") return null;
+  if (v === "true") return true;
+  if (v === "false") return false;
+  return v;
+}
+
+function opFilter(col: string, op: string, value: unknown): Filter {
+  switch (op) {
+    case "eq": return (r) => r[col] === value || String(r[col]) === String(value);
+    case "neq": return (r) => r[col] !== null && r[col] !== undefined && String(r[col]) !== String(value);
+    case "is": return (r) => (value === null ? r[col] === null || r[col] === undefined : r[col] === value);
+    case "lt": return (r) => r[col] !== null && r[col] !== undefined && cmp(r[col], value) < 0;
+    case "lte": return (r) => r[col] !== null && r[col] !== undefined && cmp(r[col], value) <= 0;
+    case "gt": return (r) => r[col] !== null && r[col] !== undefined && cmp(r[col], value) > 0;
+    case "gte": return (r) => r[col] !== null && r[col] !== undefined && cmp(r[col], value) >= 0;
+    case "in": return (r) => (value as unknown[]).map(String).includes(String(r[col]));
+    default: throw new Error(`fakeSupabase: unsupported op ${op}`);
+  }
+}
+
+export class FakeSupabase {
+  tables = new Map<string, Row[]>();
+  missingColumns = new Map<string, Set<string>>();
+  missingTables = new Set<string>();
+  /** Every write, for assertions. */
+  log: { table: string; op: string; payload?: unknown }[] = [];
+
+  table(name: string): Row[] {
+    if (!this.tables.has(name)) this.tables.set(name, []);
+    return this.tables.get(name)!;
+  }
+
+  seed(name: string, rows: Row[]): Row[] {
+    const t = this.table(name);
+    const out = rows.map((r) => ({ ...(DEFAULTS[name]?.() ?? {}), id: crypto.randomUUID(), ...r }));
+    t.push(...out);
+    return out;
+  }
+
+  rows(name: string): Row[] {
+    return clone(this.table(name));
+  }
+
+  from(name: string) {
+    return new Query(this, name);
+  }
+
+  async rpc() {
+    return { data: null, error: { code: "PGRST202", message: "rpc not available in tests" } };
+  }
+
+  get auth() {
+    return { getUser: async () => ({ data: { user: null }, error: { message: "not supported" } }) };
+  }
+
+  checkColumns(table: string, row: Row): PgError | null {
+    if (this.missingTables.has(table)) return { code: "PGRST205", message: `Could not find the table 'public.${table}' in the schema cache` };
+    const missing = this.missingColumns.get(table);
+    if (!missing) return null;
+    const bad = Object.keys(row).find((k) => missing.has(k));
+    return bad ? { code: "PGRST204", message: `Could not find the '${bad}' column of '${table}' in the schema cache` } : null;
+  }
+
+  uniqueViolation(table: string, candidate: Row, ignoreId?: unknown): PgError | null {
+    for (const cols of UNIQUE[table] ?? []) {
+      if (cols.some((c) => candidate[c] === null || candidate[c] === undefined)) continue;
+      const clash = this.table(table).find((r) => r.id !== ignoreId && cols.every((c) => String(r[c]) === String(candidate[c])));
+      if (clash) return { code: "23505", message: `duplicate key value violates unique constraint (${table}: ${cols.join(",")})` };
+    }
+    return null;
+  }
+}
+
+class Query implements PromiseLike<{ data: unknown; error: PgError | null }> {
+  private op: "select" | "insert" | "update" | "delete" | "upsert" = "select";
+  private payload: Row | Row[] | undefined;
+  private filters: Filter[] = [];
+  private returning = false;
+  private columns = "*";
+  private orderBy: { col: string; asc: boolean } | null = null;
+  private max: number | null = null;
+  private mode: "many" | "single" | "maybeSingle" = "many";
+  private conflict: string[] | null = null;
+
+  constructor(private db: FakeSupabase, private name: string) {}
+
+  select(cols = "*") {
+    if (this.op === "select") this.columns = cols;
+    else {
+      this.returning = true;
+      this.columns = cols;
+    }
+    return this;
+  }
+  insert(rows: Row | Row[]) { this.op = "insert"; this.payload = rows; return this; }
+  update(patch: Row) { this.op = "update"; this.payload = patch; return this; }
+  delete() { this.op = "delete"; return this; }
+  upsert(rows: Row | Row[], opts?: { onConflict?: string }) {
+    this.op = "upsert";
+    this.payload = rows;
+    this.conflict = opts?.onConflict?.split(",").map((s) => s.trim()) ?? ["id"];
+    return this;
+  }
+  eq(c: string, v: unknown) { this.filters.push(opFilter(c, "eq", v)); return this; }
+  neq(c: string, v: unknown) { this.filters.push(opFilter(c, "neq", v)); return this; }
+  in(c: string, v: unknown[]) { this.filters.push(opFilter(c, "in", v)); return this; }
+  is(c: string, v: unknown) { this.filters.push(opFilter(c, "is", v)); return this; }
+  lt(c: string, v: unknown) { this.filters.push(opFilter(c, "lt", v)); return this; }
+  lte(c: string, v: unknown) { this.filters.push(opFilter(c, "lte", v)); return this; }
+  gt(c: string, v: unknown) { this.filters.push(opFilter(c, "gt", v)); return this; }
+  gte(c: string, v: unknown) { this.filters.push(opFilter(c, "gte", v)); return this; }
+  filter(c: string, op: string, v: unknown) { this.filters.push(opFilter(c, op, v)); return this; }
+  match(obj: Row) { for (const [k, v] of Object.entries(obj)) this.eq(k, v); return this; }
+  not(c: string, op: string, v: unknown) { const f = opFilter(c, op, v); this.filters.push((r) => !f(r)); return this; }
+  or(expr: string) {
+    const parts = expr.split(",").map((p) => {
+      const first = p.indexOf(".");
+      const second = p.indexOf(".", first + 1);
+      return opFilter(p.slice(0, first), p.slice(first + 1, second), parseScalar(p.slice(second + 1)));
+    });
+    this.filters.push((r) => parts.some((f) => f(r)));
+    return this;
+  }
+  order(col: string, opts?: { ascending?: boolean }) { this.orderBy = { col, asc: opts?.ascending !== false }; return this; }
+  limit(n: number) { this.max = n; return this; }
+  range(from: number, to: number) { this.max = to - from + 1; return this; }
+  single() { this.mode = "single"; return this; }
+  maybeSingle() { this.mode = "maybeSingle"; return this; }
+
+  then<A = { data: unknown; error: PgError | null }, B = never>(
+    onFulfilled?: ((v: { data: unknown; error: PgError | null }) => A | PromiseLike<A>) | null,
+    onRejected?: ((e: unknown) => B | PromiseLike<B>) | null,
+  ): PromiseLike<A | B> {
+    return Promise.resolve().then(() => this.run()).then(onFulfilled, onRejected);
+  }
+
+  private matching(): Row[] {
+    return this.db.table(this.name).filter((r) => this.filters.every((f) => f(r)));
+  }
+
+  private embed(rows: Row[]): Row[] {
+    const m = this.columns.match(/(\w+):(\w+)\(\*\)/);
+    if (!m) return rows;
+    const [, alias, child] = m;
+    const fk = `${this.name.replace(/s$/, "")}_id`;
+    return rows.map((r) => ({ ...r, [alias]: this.db.table(child).filter((c) => c[fk] === r.id).map(clone) }));
+  }
+
+  private shape(rows: Row[]): { data: unknown; error: PgError | null } {
+    let out = rows;
+    if (this.orderBy) {
+      const { col, asc } = this.orderBy;
+      out = [...out].sort((a, b) => (asc ? cmp(a[col], b[col]) : cmp(b[col], a[col])));
+    }
+    if (this.max !== null) out = out.slice(0, this.max);
+    out = this.embed(out.map(clone));
+    if (this.mode === "single") {
+      if (out.length !== 1) return { data: null, error: { code: "PGRST116", message: `expected 1 row, got ${out.length}` } };
+      return { data: out[0], error: null };
+    }
+    if (this.mode === "maybeSingle") {
+      if (out.length > 1) return { data: null, error: { code: "PGRST116", message: "multiple rows" } };
+      return { data: out[0] ?? null, error: null };
+    }
+    return { data: out, error: null };
+  }
+
+  private run(): { data: unknown; error: PgError | null } {
+    const db = this.db;
+    if (db.missingTables.has(this.name)) {
+      return { data: null, error: { code: "PGRST205", message: `Could not find the table 'public.${this.name}' in the schema cache` } };
+    }
+    const table = db.table(this.name);
+
+    if (this.op === "select") return this.shape(this.matching());
+
+    if (this.op === "insert" || this.op === "upsert") {
+      const input = Array.isArray(this.payload) ? this.payload : [this.payload as Row];
+      const written: Row[] = [];
+      for (const raw of input) {
+        const colErr = db.checkColumns(this.name, raw);
+        if (colErr) return { data: null, error: colErr };
+        if (this.op === "upsert") {
+          const existing = table.find((r) => this.conflict!.every((c) => String(r[c]) === String(raw[c])));
+          if (existing) {
+            Object.assign(existing, clone(raw));
+            written.push(existing);
+            continue;
+          }
+        }
+        const row: Row = { ...(DEFAULTS[this.name]?.() ?? {}), id: crypto.randomUUID(), ...clone(raw) };
+        const dup = db.uniqueViolation(this.name, row);
+        if (dup) return { data: null, error: dup };
+        table.push(row);
+        written.push(row);
+      }
+      db.log.push({ table: this.name, op: this.op, payload: clone(this.payload) });
+      return this.returning || this.mode !== "many" ? this.shape(written) : { data: null, error: null };
+    }
+
+    if (this.op === "update") {
+      const patch = this.payload as Row;
+      const colErr = db.checkColumns(this.name, patch);
+      if (colErr) return { data: null, error: colErr };
+      const targets = this.matching();
+      for (const r of targets) {
+        const dup = db.uniqueViolation(this.name, { ...r, ...patch }, r.id);
+        if (dup) return { data: null, error: dup };
+      }
+      for (const r of targets) Object.assign(r, clone(patch));
+      db.log.push({ table: this.name, op: "update", payload: clone(patch) });
+      return this.returning ? this.shape(targets) : { data: null, error: null };
+    }
+
+    // delete
+    const targets = this.matching();
+    db.tables.set(this.name, table.filter((r) => !targets.includes(r)));
+    db.log.push({ table: this.name, op: "delete" });
+    return this.returning ? this.shape(targets) : { data: null, error: null };
+  }
+}

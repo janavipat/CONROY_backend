@@ -2,6 +2,7 @@ import type { Request, Response } from "express";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { createReturnSchema } from "../validators/schemas.js";
+import { ownsRecord } from "../middleware/customerAuth.js";
 
 interface OrderItemRow {
   product_handle: string;
@@ -28,6 +29,8 @@ export async function createReturn(req: Request, res: Response) {
     .maybeSingle();
   if (oErr) throw new ApiError(500, oErr.message);
   if (!order) throw new ApiError(404, "Order not found.");
+  // Only the order's owner may request a return (same 404 as a missing order).
+  if (!ownsRecord(req, order.phone as string | null)) throw new ApiError(404, "Order not found.");
 
   const orderItems = (order.items ?? []) as OrderItemRow[];
 

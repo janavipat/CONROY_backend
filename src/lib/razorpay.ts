@@ -98,3 +98,63 @@ export function verifyRazorpaySignature(params: {
   const b = Buffer.from(params.razorpaySignature);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
+
+/* ───────────────────── Server-side payment verification ───────────────────── */
+
+/** The fields of a Razorpay payment this backend relies on. */
+export interface RazorpayPayment {
+  id: string;
+  order_id: string | null;
+  status: "created" | "authorized" | "captured" | "refunded" | "failed" | string;
+  captured: boolean;
+  amount: number; // paise
+  currency: string;
+  amount_refunded?: number;
+  method?: string;
+  created_at?: number;
+}
+
+async function razorpayGet<T>(path: string): Promise<T> {
+  const auth = Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString("base64");
+  let res: Response;
+  try {
+    res = await fetch(`${RAZORPAY_API}${path}`, {
+      headers: { Authorization: `Basic ${auth}` },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    throw new ApiError(503, "Could not reach Razorpay to confirm the payment. Please retry.");
+  }
+  if (res.status === 404) throw new ApiError(404, "Razorpay does not know this payment.");
+  if (!res.ok) throw new ApiError(502, `Razorpay lookup failed: ${res.status}`);
+  return (await res.json()) as T;
+}
+
+/**
+ * Asks Razorpay directly for a payment. A valid checkout signature proves the
+ * callback wasn't forged; only this proves the money was actually captured,
+ * and for how much.
+ */
+export function fetchRazorpayPayment(paymentId: string): Promise<RazorpayPayment> {
+  return razorpayGet<RazorpayPayment>(`/payments/${encodeURIComponent(paymentId)}`);
+}
+
+/** All payments attempted against one Razorpay order (for reconciliation). */
+export async function fetchRazorpayOrderPayments(orderId: string): Promise<RazorpayPayment[]> {
+  const body = await razorpayGet<{ items?: RazorpayPayment[] }>(`/orders/${encodeURIComponent(orderId)}/payments`);
+  return body.items ?? [];
+}
+
+/**
+ * Verifies a Razorpay webhook: X-Razorpay-Signature is an HMAC-SHA256 of the
+ * exact raw request body, keyed with the webhook secret (a different secret
+ * from the API key secret).
+ */
+export function verifyRazorpayWebhookSignature(rawBody: Buffer | undefined, signature: string | undefined): boolean {
+  if (!env.RAZORPAY_WEBHOOK_SECRET || !rawBody || !signature) return false;
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", env.RAZORPAY_WEBHOOK_SECRET).update(rawBody).digest("hex"),
+  );
+  const given = Buffer.from(signature);
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
