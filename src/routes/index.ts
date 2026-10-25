@@ -11,6 +11,7 @@ import {
   trackShipmentForOrder,
   drainShipmentJobs,
   checkServiceabilityAction,
+  requestPickupAction,
 } from "../controllers/shipping.controller.js";
 import { runShipmentJobs } from "../controllers/jobs.controller.js";
 import { delhiveryWebhook, courierEventsWebhook } from "../controllers/webhooks.controller.js";
@@ -287,6 +288,7 @@ router.get("/admin/orders/:id/notifications", asyncHandler(orderWhatsappLog));
 router.get("/admin/orders/:orderId/shipment", asyncHandler(getShipmentForOrder));
 router.get("/admin/orders/:orderId/shipment/track", asyncHandler(trackShipmentForOrder));
 router.get("/admin/shipping/serviceability", asyncHandler(checkServiceabilityAction));
+router.post("/admin/orders/:orderId/shipment/pickup", asyncHandler(requestPickupAction));
 router.post("/admin/shipments/drain", asyncHandler(drainShipmentJobs));
 router.post("/admin/orders/:orderId/shipment", asyncHandler(createShipmentAction));
 router.get("/admin/customers", asyncHandler(listCustomers));

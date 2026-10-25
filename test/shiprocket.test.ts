@@ -34,7 +34,7 @@ test("COD booking: serviceability → order → AWB → pickup → label, all ID
     "GET /v1/external/courier/serviceability/",
     "POST /v1/external/orders/create/adhoc",
     "POST /v1/external/courier/assign/awb",
-    "POST /v1/external/courier/generate/pickup",
+    // No pickup request: SHIPROCKET_PICKUP_ENABLED defaults to off.
     "POST /v1/external/courier/generate/label",
   ]);
 
@@ -56,7 +56,7 @@ test("COD booking: serviceability → order → AWB → pickup → label, all ID
   assert.equal(row.courier_name, "Xpressbees Surface", "recommended courier");
   assert.equal(row.tracking_url, `https://shiprocket.co/tracking/${row.waybill}`);
   assert.match(String(row.label_url), /\.pdf$/);
-  assert.equal(row.stage, "booked");
+  assert.equal(row.stage, "awb_assigned", "booked up to the AWB; pickup is a separate opt-in");
   assert.equal(w.db.rows("orders")[0].fulfillment_status, "Manifested");
   assert.equal(w.delhivery.creates.length, 0);
   assert.equal(blocked.length, 0, "no real network");

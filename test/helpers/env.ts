@@ -31,8 +31,9 @@ const fakes: Record<string, string> = {
   RAZORPAY_KEY_ID: "rzp_test_fake",
   RAZORPAY_KEY_SECRET: "test_key_secret",
   RAZORPAY_WEBHOOK_SECRET: "test_webhook_secret",
-  CUSTOMER_SESSION_SECRET: "test-customer-session-secret",
-  CUSTOMER_AUTH_REQUIRED: "true",
+  CUSTOMER_SESSION_SECRET: "test-customer-session-secret-0123456789abcdef",
+  // Most suites assert the final (enforced) state; auth-modes.test.ts covers soft/off.
+  CUSTOMER_AUTH_MODE: "enforce",
   PAYMENTS_ALLOW_DEMO_CHECKOUT: "false",
   DELHIVERY_API_URL: "https://delhivery.test",
   DELHIVERY_API_TOKEN: "fake-delhivery-token",
@@ -65,4 +66,4 @@ export function applyTestEnv(overrides: Record<string, string> = {}): void {
   for (const [k, v] of Object.entries({ ...fakes, ...overrides })) process.env[k] = v;
 }
 
-applyTestEnv(JSON.parse(process.env.TEST_ENV_OVERRIDES ?? "{}"));
+applyTestEnv(JSON.parse(process.env.TEST_ENV_OVERRIDES || "{}"));

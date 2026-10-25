@@ -5,7 +5,7 @@ import { cancelOrderSchema, CANCELLABLE_STATUSES } from "../validators/schemas.j
 import { createOrderSchema } from "../validators/schemas.js";
 import { resolveCart, persistOrder } from "../lib/pricing.js";
 import { computeDiscount } from "../lib/offers.js";
-import { stopShipmentsForOrder, markShipmentsCancelled } from "../lib/shipping/stopShipments.js";
+import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
@@ -164,6 +164,9 @@ export async function cancelOrder(req: Request, res: Response) {
   }
 
   if (uErr) {
+    // The order stays live: withdraw any "cancel when booked" flags so a
+    // booking finishing now isn't cancelled at the courier.
+    await clearCancelRequests(stop.pending);
     // Never leak Postgres/PostgREST internals to a shopper — log the real
     // cause (e.g. "column ... does not exist" when cancel-order.sql hasn't
     // been run yet) and return the customer-facing message.

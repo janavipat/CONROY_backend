@@ -13,12 +13,14 @@ export interface StopShipmentsResult {
   /**
    * Rows whose booking was in flight. They are flagged cancel_requested; the
    * booking cancels itself at the courier as soon as it completes
-   * (createShipment.ts, "Idempotency layer 4"). Not a reason to block.
+   * (createShipment.ts, "Idempotency layer 4"). If the caller's own state
+   * change then fails, it MUST call clearCancelRequests(pending).
    */
-  pending?: string[];
+  pending: string[];
   /**
    * Set when the courier refused. The caller must leave every record exactly
-   * as it was and surface this to the operator.
+   * as it was and surface this to the operator. (Flags set by this call have
+   * already been cleared.)
    */
   blocked?: { status: number; message: string };
 }
@@ -35,6 +37,22 @@ type ShipmentRow = {
 };
 
 const BOOKING_STALE_MS = 5 * 60_000;
+
+async function setCancelRequested(ids: string[], value: string | null): Promise<void> {
+  if (!ids.length) return;
+  await writeWithOptionalColumns({ cancel_requested_at: value }, ["cancel_requested_at"], (row) =>
+    supabaseAdmin.from("shipments").update(row).in("id", ids),
+  );
+}
+
+/**
+ * Withdraws in-flight cancellation flags — for a caller whose own state change
+ * failed after stopShipmentsForOrder succeeded, so a booking finishing later
+ * doesn't cancel the courier booking of an order that is still live.
+ */
+export async function clearCancelRequests(ids: string[]): Promise<void> {
+  await setCancelRequested(ids, null);
+}
 
 /**
  * Stops every live courier booking for an order — each through the courier
@@ -56,6 +74,12 @@ export async function stopShipmentsForOrder(orderId: string): Promise<StopShipme
   const stopped: string[] = [];
   const pending: string[] = [];
 
+  const blocked = async (status: number, message: string): Promise<StopShipmentsResult> => {
+    // Nothing is going to change: withdraw the flags this call set.
+    await clearCancelRequests(pending);
+    return { stopped, pending: [], blocked: { status, message } };
+  };
+
   for (const shipment of (shipmentRows ?? []) as ShipmentRow[]) {
     const waybill = shipment.waybill ?? undefined;
     const providerOrderId = shipment.provider_order_id ?? undefined;
@@ -68,9 +92,7 @@ export async function stopShipmentsForOrder(orderId: string): Promise<StopShipme
         Boolean(shipment.booking_started_at) &&
         Date.now() - new Date(shipment.booking_started_at as string).getTime() < BOOKING_STALE_MS;
       if (inFlight) {
-        await writeWithOptionalColumns({ cancel_requested_at: new Date().toISOString() }, ["cancel_requested_at"], (row) =>
-          supabaseAdmin.from("shipments").update(row).eq("id", shipment.id),
-        );
+        await setCancelRequested([shipment.id], new Date().toISOString());
         pending.push(shipment.id);
       }
       continue;
@@ -93,24 +115,15 @@ export async function stopShipmentsForOrder(orderId: string): Promise<StopShipme
     });
 
     if (result.outcome === "in_transit") {
-      return {
-        stopped,
-        pending,
-        blocked: {
-          status: 409,
-          message:
-            "This order is already with the courier and can no longer be cancelled. Please refuse the delivery or start a return once it arrives.",
-        },
-      };
+      return blocked(
+        409,
+        "This order is already with the courier and can no longer be cancelled. Please refuse the delivery or start a return once it arrives.",
+      );
     }
     if (result.outcome === "failed") {
       // Unresolved — nothing changes while a live shipment could still go out.
       console.warn(`${provider.name} cancel unresolved for order ${orderId}: ${result.message ?? ""}`);
-      return {
-        stopped,
-        pending,
-        blocked: { status: 503, message: "We couldn't confirm the cancellation with the courier. Please try again in a moment." },
-      };
+      return blocked(503, "We couldn't confirm the cancellation with the courier. Please try again in a moment.");
     }
     // cancelled / cancel_requested / not_found: nothing will be collected.
     stopped.push(shipment.id);

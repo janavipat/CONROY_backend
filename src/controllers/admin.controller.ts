@@ -2,7 +2,7 @@ import type { Request, Response } from "express";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { uploadProductImage } from "../lib/storage.js";
-import { stopShipmentsForOrder, markShipmentsCancelled } from "../lib/shipping/stopShipments.js";
+import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
@@ -497,6 +497,7 @@ export async function deleteAdminOrder(req: Request, res: Response) {
     .update({ deleted_at: new Date().toISOString(), deleted_by: "admin" })
     .eq("id", id);
   if (dErr) {
+    await clearCancelRequests(stop.pending);
     console.error(`Admin order delete failed for ${id}:`, dErr.message);
     throw new ApiError(500, "The shipment was stopped but the order could not be deleted.");
   }
@@ -604,7 +605,10 @@ export async function purgeAdminOrder(req: Request, res: Response) {
   }
 
   const { error: dErr } = await supabaseAdmin.from("orders").delete().eq("id", id);
-  if (dErr) throw new ApiError(500, dErr.message);
+  if (dErr) {
+    await clearCancelRequests(stop.pending);
+    throw new ApiError(500, dErr.message);
+  }
 
   res.json({ ok: true, message: "Order permanently deleted." });
 }

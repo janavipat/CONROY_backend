@@ -26,14 +26,20 @@ function sign(data: string, secret: string): string {
   return crypto.createHmac("sha256", secret).update(data).digest("base64url");
 }
 
+/** True when a usable (32+ character) session secret is configured. */
 export function customerSessionsConfigured(): boolean {
-  return Boolean(env.CUSTOMER_SESSION_SECRET);
+  return env.sessionSecretOk;
+}
+
+/** True for tokens in this module's format (as opposed to legacy opaque ones). */
+export function looksSigned(token: string): boolean {
+  return token.startsWith(`${VERSION}.`) && token.split(".").length === 3;
 }
 
 /** Issues a session for a verified E.164 phone number. Throws if unconfigured. */
 export function issueCustomerSession(phone: string, now = Date.now()): string {
   const secret = env.CUSTOMER_SESSION_SECRET;
-  if (!secret) throw new Error("CUSTOMER_SESSION_SECRET is not configured.");
+  if (!env.sessionSecretOk) throw new Error("CUSTOMER_SESSION_SECRET is not configured (32+ characters).");
   const iat = Math.floor(now / 1000);
   const claims: CustomerSessionClaims = { phone, iat, exp: iat + env.CUSTOMER_SESSION_TTL_DAYS * 86_400 };
   const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
@@ -43,7 +49,7 @@ export function issueCustomerSession(phone: string, now = Date.now()): string {
 /** Returns the claims of a valid, unexpired token — otherwise null. Never throws. */
 export function verifyCustomerSession(token: string | undefined | null, now = Date.now()): CustomerSessionClaims | null {
   const secret = env.CUSTOMER_SESSION_SECRET;
-  if (!secret || !token) return null;
+  if (!env.sessionSecretOk || !token) return null;
   const parts = token.split(".");
   if (parts.length !== 3 || parts[0] !== VERSION) return null;
 

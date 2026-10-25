@@ -141,6 +141,15 @@ export async function persistOrder(params: {
     razorpay_order_id?: string;
     razorpay_payment_id?: string;
   } | null;
+  /**
+   * "await" (default): queue the shipment and wait for it up to a bound, then
+   * send the confirmation. "defer": do neither — the caller runs
+   * confirmOrderFulfilment() once it has finished its own bookkeeping (the
+   * payment path does, so its idempotency claim isn't held during the wait).
+   */
+  fulfilment?: "await" | "defer";
+  /** Overrides the bounded wait for the courier (ms). */
+  shipmentWaitMs?: number;
 }) {
   const { cart } = params;
 
@@ -227,47 +236,45 @@ export async function persistOrder(params: {
     }
   }
 
-  /*
-   * Auto-ship: paid and COD orders are both confirmed, ready-to-fulfil orders.
-   *
-   * The attempt is awaited up to a bound rather than left to run loose. Not
-   * awaiting it at all is what stranded orders in practice: once checkout has
-   * responded the platform freezes the function, so the Delhivery call died
-   * part-way and the job sat at 'running' with nothing recording a result —
-   * roughly two in five orders never reached the courier. Manifesting normally
-   * takes a few seconds, so most orders now have their waybill before the
-   * customer sees the confirmation.
-   *
-   * The bound is what keeps a slow courier from holding checkout open. If it
-   * expires the order is still returned immediately and the job is left to the
-   * queue, which retries it — the shipment is never lost, only delayed.
-   */
-  if (params.status === "paid" || params.status === "cod_pending") {
-    await enqueueCreateShipmentJob(order.id as string);
-    await Promise.race([
-      fireShipmentJobNow(order.id as string),
-      new Promise((resolve) => setTimeout(resolve, CHECKOUT_SHIPMENT_WAIT_MS)),
-    ]);
-
-    /*
-     * Tell the customer their order is in. Deliberately NOT awaited, even
-     * though the shipment above is: the courier call earns its bounded wait
-     * because a lost manifest strands the parcel, whereas a WhatsApp message
-     * that arrives a second after the confirmation page costs nothing. Meta is
-     * never given the chance to hold checkout open.
-     *
-     * The row is passed in rather than the id so this doesn't re-read the
-     * order — `discount` is only on `order` after the best-effort update above.
-     */
-    void notifyOrderEvent("order_confirmed", {
-      id: order.id as string,
-      phone: params.phone ?? null,
-      full_name: params.fullName ?? null,
-      subtotal: cart.subtotal,
-      discount,
-      currency: cart.currency,
-    });
+  if (params.fulfilment !== "defer" && (params.status === "paid" || params.status === "cod_pending")) {
+    await confirmOrderFulfilment(
+      {
+        id: order.id as string,
+        phone: params.phone ?? null,
+        full_name: params.fullName ?? null,
+        subtotal: cart.subtotal,
+        discount,
+        currency: cart.currency,
+      },
+      params.shipmentWaitMs,
+    );
   }
 
   return { ...order, ...shipFields, discount, offer_code: params.offerCode ?? null, items: cart.lineItems };
+}
+
+/**
+ * What happens once an order is confirmed (COD placed, or payment verified):
+ * queue the courier booking and give it a bounded head start, then tell the
+ * customer.
+ *
+ * The attempt is awaited up to a bound rather than left to run loose. Not
+ * awaiting it at all is what stranded orders in practice: once the response is
+ * sent the platform freezes the function, so the courier call died part-way
+ * and the job sat at 'running' with nothing recording a result. The bound
+ * keeps a slow courier from holding the request open; if it expires the job
+ * stays queued and the cron/drain retries it — never lost, only delayed.
+ *
+ * The WhatsApp confirmation is deliberately not awaited.
+ */
+export async function confirmOrderFulfilment(
+  order: { id: string; phone: string | null; full_name: string | null; subtotal: number; discount: number; currency: string },
+  waitMs = CHECKOUT_SHIPMENT_WAIT_MS,
+): Promise<void> {
+  await enqueueCreateShipmentJob(order.id);
+  await Promise.race([
+    fireShipmentJobNow(order.id),
+    new Promise((resolve) => setTimeout(resolve, waitMs)),
+  ]);
+  void notifyOrderEvent("order_confirmed", order);
 }

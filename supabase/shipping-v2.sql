@@ -17,8 +17,10 @@ alter table public.shipments add column if not exists courier_name         text;
 alter table public.shipments add column if not exists courier_id           text;
 alter table public.shipments add column if not exists tracking_url         text;
 -- label_url and pickup_id already exist (shipping.sql).
--- booking | order_created | awb_assigned | booked | failed | cancelled | cancel_failed
+-- booking | order_created | awb_assigned | booked | closed | failed | cancelled | cancel_failed
 alter table public.shipments add column if not exists stage                text;
+alter table public.shipments add column if not exists last_error           text;
+alter table public.shipments add column if not exists pickup_scheduled_at  timestamptz;
 alter table public.shipments add column if not exists booking_started_at   timestamptz;
 alter table public.shipments add column if not exists cancel_requested_at  timestamptz;
 alter table public.shipments add column if not exists cancelled_at         timestamptz;
@@ -30,6 +32,9 @@ create unique index if not exists shipments_provider_order_uq
   on public.shipments (provider, provider_order_id) where provider_order_id is not null;
 create index if not exists shipments_provider_status_idx
   on public.shipments (provider, status);
+-- The Shiprocket poll reads active shipments oldest-checked first.
+create index if not exists shipments_provider_stage_updated_idx
+  on public.shipments (provider, stage, updated_at);
 
 -- 2. Tracking events: which courier, and its own status code. Existing rows
 --    become 'delhivery' through the default — the only courier they came from.

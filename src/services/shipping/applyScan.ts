@@ -79,10 +79,13 @@ export async function applyScan(
 
   if (!shipment) return { applied: false, deduped: false, unmatched: true };
 
-  await supabaseAdmin
-    .from("shipments")
-    .update({ status: event.status, updated_at: new Date().toISOString() })
-    .eq("id", shipment.id);
+  // A final status closes the shipment for polling (optional column).
+  const closes = event.rank >= 4 && ["Delivered", "Returned", "Cancelled"].includes(event.internalStatus);
+  await writeWithOptionalColumns(
+    { status: event.status, updated_at: new Date().toISOString(), ...(closes ? { stage: "closed" } : {}) },
+    ["stage"],
+    (row) => supabaseAdmin.from("shipments").update(row).eq("id", shipment.id),
+  );
 
   // rank 0 = an event status-map.ts didn't recognize — record it, but don't
   // let an unknown event touch the order's fulfillment_status.

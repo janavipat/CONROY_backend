@@ -126,3 +126,24 @@ test("order phone comes from the session, not the request body", async () => {
   assert.equal(res.status, 201);
   assert.equal(w.db.rows("orders")[0].phone, CUSTOMER);
 });
+
+test("admin tracking of a Delhivery shipment goes to Delhivery with its waybill (unchanged)", async () => {
+  const order = w.seedOrder({ fulfillment_status: "Manifested" });
+  w.db.seed("shipments", [{ order_id: order.id, ref_no: order.id, provider: "delhivery", waybill: "DLVTRACK1", status: "Manifested" }]);
+  const res = await api(server.url, "GET", `/admin/orders/${order.id}/shipment/track`, { headers: { "x-admin-key": "test-admin-key" } });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.data.provider, "delhivery");
+  assert.deepEqual(w.delhivery.trackCalls, ["DLVTRACK1"]);
+  assert.equal(res.body.data.courierStatus, "In Transit");
+  assert.equal(res.body.data.trackingUrl, "https://www.delhivery.com/track/package/DLVTRACK1");
+});
+
+test("cron runs a queued Delhivery job exactly as before", async () => {
+  const order = w.seedOrder();
+  w.db.seed("shipment_jobs", [{ order_id: order.id, kind: "create" }]);
+  const res = await api(server.url, "GET", "/jobs/shipment/run", { headers: { Authorization: "Bearer cron-test" } });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.processed, 1);
+  assert.equal(w.delhivery.creates.length, 1);
+  assert.equal(w.db.rows("shipment_jobs")[0].state, "done");
+});

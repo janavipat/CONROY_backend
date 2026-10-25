@@ -20,6 +20,8 @@ export const SHIPMENT_V2_COLUMNS = [
   "booking_started_at",
   "cancel_requested_at",
   "cancelled_at",
+  "last_error",
+  "pickup_scheduled_at",
 ] as const;
 
 /** A booking claim older than this is presumed abandoned (process killed). */
@@ -74,6 +76,16 @@ export function paymentGate(order: Record<string, unknown>): string | null {
 }
 
 /**
+ * PostgREST filter for "this row may be claimed for booking": never claimed,
+ * not currently booking, or a booking claim gone stale. The timestamp is
+ * double-quoted: inside an or=(...) list PostgREST treats ',', '.', ':', '('
+ * and ')' as reserved, and an ISO timestamp contains ':' and '.'.
+ */
+export function claimableFilter(staleBeforeIso: string): string {
+  return `stage.is.null,stage.neq.booking,booking_started_at.lt."${staleBeforeIso}"`;
+}
+
+/**
  * Claims the shipment row for one booking attempt so two workers (checkout's
  * immediate attempt, the cron, the admin button) can't book the same order
  * twice. Returns "legacy" when shipping-v2.sql isn't applied (no claim column).
@@ -85,7 +97,7 @@ async function claimBooking(shipmentId: string, provider: ProviderName): Promise
     .from("shipments")
     .update({ stage: "booking", booking_started_at: now.toISOString(), provider })
     .eq("id", shipmentId)
-    .or(`stage.is.null,stage.neq.booking,booking_started_at.lt.${staleBefore}`)
+    .or(claimableFilter(staleBefore))
     .select("id")
     .maybeSingle();
   if (error) {
@@ -164,9 +176,19 @@ export async function createShipmentForOrder(
       ? existing.provider
       : "delhivery"
     : undefined;
-  const untouched = existing && !existing.waybill && !existing.provider_order_id;
-  const providerName: ProviderName =
-    opts.provider && (!existing || untouched) ? opts.provider : (rowProvider ?? defaultProviderName());
+  let providerName: ProviderName = rowProvider ?? opts.provider ?? defaultProviderName();
+  if (existing && opts.provider && opts.provider !== rowProvider) {
+    const switched = await mayMoveToProvider(existing as ShipmentRow, orderId, opts.provider);
+    if (switched.adopt) {
+      // The old courier did book it after all: record that instead of re-booking.
+      const prior = switched.adopt;
+      return finalizeBooking(order, existing as ShipmentRow, getProvider(rowProvider ?? "delhivery"), prior, "Recovered an existing courier booking");
+    }
+    if (!switched.allowed) {
+      return { ok: false, classification: "permanent", provider: rowProvider, message: switched.reason ?? "This shipment can't be moved to another courier." };
+    }
+    providerName = opts.provider;
+  }
 
   let row = existing as ShipmentRow | null;
   if (!row) {
@@ -220,7 +242,9 @@ async function bookClaimed(
   const name = label(provider.name);
 
   // Idempotency layer 3: a previous attempt may have reached the courier.
-  const previousAttempt = Boolean(row.status === "failed" || row.provider_order_id || (row.stage && row.stage !== "booking"));
+  // Any earlier attempt — including one abandoned mid-booking (a stale
+  // 'booking' claim we just took over) — may have reached the courier.
+  const previousAttempt = Boolean(row.status === "failed" || row.provider_order_id || row.stage);
   let resume = row.provider_order_id
     ? { providerOrderId: row.provider_order_id ?? undefined, providerShipmentId: row.provider_shipment_id ?? undefined }
     : undefined;
@@ -286,6 +310,7 @@ async function bookClaimed(
     email: (order.email as string) || undefined,
     paymentMode: isCod ? "cod" : "prepaid",
     codAmount: isCod ? declaredValue : undefined,
+    currency: (order.currency as string) || "INR",
     items: items.map((i) => ({
       title: i.title,
       quantity: i.quantity,
@@ -309,6 +334,7 @@ async function bookClaimed(
       ...(result.providerOrderId ? { provider_order_id: result.providerOrderId, provider_shipment_id: result.providerShipmentId } : {}),
       stage: result.stage ?? "failed",
       booking_started_at: null,
+      last_error: (result.error?.message ?? `${name} rejected the shipment.`).slice(0, 500),
     });
     return {
       ok: false,
@@ -351,6 +377,7 @@ async function finalizeBooking(
     ...(result.labelUrl ? { label_url: result.labelUrl } : {}),
     stage: result.stage ?? "booked",
     booking_started_at: null,
+    last_error: null,
   });
 
   // Idempotency layer 4: was the order cancelled while we were booking?
@@ -416,4 +443,31 @@ async function finalizeBooking(
     provider: provider.name,
     message: `${verb} — waybill ${waybill}.${note}`,
   };
+}
+
+/**
+ * May an existing shipment row move to another courier (admin choice)?
+ * Only a row that never reached any courier: no AWB, no courier order id, not
+ * mid-booking — and, for Delhivery (whose create returns the AWB in one call,
+ * so a timed-out create may have succeeded), only after asking Delhivery that
+ * it really has no booking for this order.
+ */
+async function mayMoveToProvider(
+  row: ShipmentRow,
+  orderId: string,
+  target: ProviderName,
+): Promise<{ allowed: boolean; reason?: string; adopt?: CreateShipmentResult }> {
+  if (row.waybill || row.provider_order_id) {
+    return { allowed: false, reason: `Already booked with ${row.provider ?? "delhivery"} — cancel it there first.` };
+  }
+  const startedAt = row.booking_started_at ? new Date(row.booking_started_at).getTime() : 0;
+  if (row.stage === "booking" && Date.now() - startedAt < BOOKING_STALE_MS) {
+    return { allowed: false, reason: "A booking is in progress for this order." };
+  }
+  const current = getProvider(isProviderName(row.provider) ? row.provider : "delhivery");
+  if (current.name !== target) {
+    const prior = await current.findExisting(orderId).catch(() => null);
+    if (prior?.waybill) return { allowed: false, adopt: prior };
+  }
+  return { allowed: true };
 }

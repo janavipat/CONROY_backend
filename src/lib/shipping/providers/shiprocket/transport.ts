@@ -25,9 +25,33 @@ export type SrTransport = <T = unknown>(req: SrRequest) => Promise<SrResponse<T>
 /** Network-level failure (timeout, DNS, reset) — always retryable. */
 export class ShiprocketNetworkError extends Error {}
 
+/** The API user can't log in (wrong/missing credentials, user disabled) — not retryable. */
+export class ShiprocketAuthError extends Error {}
+
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Tokens are valid for 10 days (Shiprocket docs); renew a day early. */
 const TOKEN_TTL_MS = 9 * 24 * 3_600_000;
+/** Renew this long before the token's own expiry claim, when it has one. */
+const TOKEN_SAFETY_MS = 60 * 60_000;
+/** Read-only calls are retried this many times on 429/5xx/network errors. */
+const GET_RETRIES = 2;
+
+/** Expiry from the JWT's exp claim, if present and sane; never throws. */
+export function tokenExpiry(token: string, now = Date.now()): number {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8")) as { exp?: number };
+    if (typeof payload.exp === "number") {
+      const exp = payload.exp * 1000 - TOKEN_SAFETY_MS;
+      if (exp > now) return Math.min(exp, now + TOKEN_TTL_MS);
+      return now; // already (nearly) expired → re-login on next use
+    }
+  } catch {
+    /* not a JWT we can read */
+  }
+  return now + TOKEN_TTL_MS;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
 
@@ -54,14 +78,17 @@ async function rawFetch(req: SrRequest, token?: string): Promise<SrResponse> {
   try {
     body = text ? JSON.parse(text) : null;
   } catch {
-    body = { raw: text.slice(0, 500) };
+    // Malformed (non-JSON) reply: keep a bounded excerpt for the error log.
+    body = { malformed: true, raw: text.slice(0, 500) };
   }
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter && body && typeof body === "object") (body as Record<string, unknown>).retry_after = Number(retryAfter);
   return { status: res.status, body };
 }
 
 async function login(): Promise<string> {
   if (!env.SHIPROCKET_API_EMAIL || !env.SHIPROCKET_API_PASSWORD) {
-    throw new Error("Shiprocket API user is not configured (SHIPROCKET_API_EMAIL/PASSWORD).");
+    throw new ShiprocketAuthError("Shiprocket API user is not configured (SHIPROCKET_API_EMAIL/PASSWORD).");
   }
   const res = await rawFetch({
     method: "POST",
@@ -69,21 +96,44 @@ async function login(): Promise<string> {
     body: { email: env.SHIPROCKET_API_EMAIL, password: env.SHIPROCKET_API_PASSWORD },
   });
   const token = (res.body as { token?: string } | null)?.token;
-  if (res.status !== 200 || !token) throw new Error(`Shiprocket login failed (HTTP ${res.status}).`);
-  cachedToken = { token, expiresAt: Date.now() + TOKEN_TTL_MS };
+  if (res.status === 429 || res.status >= 500) throw new ShiprocketNetworkError(`Shiprocket login unavailable (HTTP ${res.status}).`);
+  if (res.status !== 200 || !token) throw new ShiprocketAuthError(`Shiprocket login failed (HTTP ${res.status}).`);
+  cachedToken = { token, expiresAt: tokenExpiry(token) };
   return token;
+}
+
+async function authed(req: SrRequest): Promise<SrResponse> {
+  const token = cachedToken && cachedToken.expiresAt > Date.now() ? cachedToken.token : await login();
+  const first = await rawFetch(req, token);
+  if (first.status !== 401) return first;
+  // Expired or revoked token: log in once more and retry this request once.
+  cachedToken = null;
+  return rawFetch(req, await login());
 }
 
 /**
  * Live transport. The token is cached per process (serverless cold starts log
  * in again — acceptable at CONROY's volume) and refreshed once on a 401.
+ *
+ * Only read-only GETs are retried here (429/5xx/network, short backoff that
+ * honours Retry-After up to 2 s). Writes are never retried in-call: a write
+ * whose reply was lost may have happened, and the booking flow recovers that
+ * through findExisting rather than by blindly repeating it.
  */
 const liveTransport: SrTransport = async <T>(req: SrRequest): Promise<SrResponse<T>> => {
-  const token = cachedToken && cachedToken.expiresAt > Date.now() ? cachedToken.token : await login();
-  const first = await rawFetch(req, token);
-  if (first.status !== 401) return first as SrResponse<T>;
-  cachedToken = null;
-  return (await rawFetch(req, await login())) as SrResponse<T>;
+  const attempts = req.method === "GET" ? GET_RETRIES + 1 : 1;
+  for (let i = 1; ; i++) {
+    try {
+      const res = await authed(req);
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable || i >= attempts) return res as SrResponse<T>;
+      const after = Number((res.body as { retry_after?: number } | null)?.retry_after);
+      await sleep(Number.isFinite(after) && after > 0 ? Math.min(after * 1000, 2000) : 300 * i);
+    } catch (err) {
+      if (!(err instanceof ShiprocketNetworkError) || i >= attempts) throw err;
+      await sleep(300 * i);
+    }
+  }
 };
 
 let mock: ShiprocketMock | null = null;
@@ -100,6 +150,12 @@ export function activeTransport(): SrTransport | null {
   if (env.SHIPROCKET_MODE === "mock") return getShiprocketMock().transport;
   if (env.SHIPROCKET_MODE === "live") return liveTransport;
   return null;
+}
+
+/** Test-only: the live transport (to exercise login/expiry/retry over a stubbed fetch). */
+export function __liveTransportForTests(): SrTransport {
+  if (env.NODE_ENV !== "test") throw new Error("Only available in tests.");
+  return liveTransport;
 }
 
 /** Test-only: installs a transport regardless of SHIPROCKET_MODE. */

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import type { Request, Response } from "express";
 import { env } from "../config/env.js";
 import { supabaseAdmin } from "../lib/supabase.js";
-import { currentShiprocketStatusCode, parseShiprocketWebhook } from "../lib/shipping/providers/shiprocket/index.js";
+import { confirmShiprocketStatus, parseShiprocketWebhook } from "../lib/shipping/providers/shiprocket/index.js";
 import { SHIPROCKET_TERMINAL_STATUSES } from "../lib/shipping/providers/shiprocket/status-map.js";
 import { normalizeStatus } from "../lib/shipping/providers/delhivery/status-map.js";
 import { applyScan } from "../services/shipping/applyScan.js";
@@ -136,7 +136,8 @@ async function logCourierWebhook(provider: string, authenticated: boolean, match
  */
 export async function courierEventsWebhook(req: Request, res: Response) {
   if (!env.SHIPROCKET_WEBHOOK_TOKEN || !sameSecret(req.header("x-api-key"), env.SHIPROCKET_WEBHOOK_TOKEN)) {
-    await logCourierWebhook("shiprocket", false, null, req.body, "rejected: bad or missing x-api-key");
+    // Don't store an unauthenticated caller's body: anyone could fill the table.
+    await logCourierWebhook("shiprocket", false, null, { bytes: req.rawBody?.length ?? 0 }, "rejected: bad or missing x-api-key");
     res.status(401).json({ ok: false });
     return;
   }
@@ -149,8 +150,9 @@ export async function courierEventsWebhook(req: Request, res: Response) {
   }
 
   if (SHIPROCKET_TERMINAL_STATUSES.has(event.internalStatus)) {
-    const current = await currentShiprocketStatusCode(event.waybill);
-    if (current === null || String(current) !== event.statusCode) {
+    const confirmed = await confirmShiprocketStatus(event.waybill, event.statusCode ?? "");
+    if (confirmed !== true) {
+      const current = confirmed === null ? "unavailable" : "a different status";
       // Not confirmed: keep it out of shipment_events entirely. Recording it
       // there would occupy the de-duplication slot and make the genuine event
       // (from a later webhook or the poll) look like a duplicate.

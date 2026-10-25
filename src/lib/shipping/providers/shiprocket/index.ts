@@ -12,7 +12,7 @@ import type {
   StructuredCancelResult,
   TrackingResult,
 } from "../../provider.js";
-import { activeTransport, ShiprocketNetworkError, type SrRequest, type SrResponse } from "./transport.js";
+import { activeTransport, ShiprocketAuthError, ShiprocketNetworkError, type SrRequest, type SrResponse } from "./transport.js";
 import { normalizeShiprocketStatus } from "./status-map.js";
 
 /**
@@ -50,6 +50,7 @@ async function call<T = Record<string, unknown>>(req: SrRequest): Promise<SrResp
     return await transport<T>(req);
   } catch (err) {
     if (err instanceof ShiprocketNetworkError) return { error: TRANSIENT(`Shiprocket unreachable: ${err.message}`, "NETWORK") };
+    if (err instanceof ShiprocketAuthError) return { error: PERMANENT(err.message, "AUTH") };
     return { error: TRANSIENT(err instanceof Error ? err.message : String(err)) };
   }
 }
@@ -60,6 +61,9 @@ function isError<T>(r: SrResponse<T> | { error: ShippingError }): r is { error: 
 
 /** Shiprocket replies 200 to some failures; HTTP status alone is not enough. */
 function classifyStatus(status: number, body: unknown): ShippingError {
+  // A reply we can't parse may hide a success: retry, and let findExisting
+  // adopt whatever was created rather than assuming nothing was.
+  if ((body as { malformed?: boolean } | null)?.malformed) return TRANSIENT(`Shiprocket sent an unreadable reply (HTTP ${status}).`, "MALFORMED");
   const message = describe(body) || `Shiprocket HTTP ${status}`;
   if (status === 401 || status === 403) return PERMANENT(message, "AUTH");
   if (status === 429 || status >= 500) return TRANSIENT(message);
@@ -174,6 +178,14 @@ export function buildAdhocOrder(input: CreateShipmentInput): { payload?: Record<
   if (!env.SHIPROCKET_PICKUP_LOCATION) return { error: PERMANENT("SHIPROCKET_PICKUP_LOCATION is not configured.") };
   if (!input.dimensionsCm || !input.weightG) return { error: PERMANENT("Package weight and dimensions are required.") };
   if (input.items.some((i) => !i.sku)) return { error: PERMANENT("Every item needs a SKU.", "NO_SKU") };
+  if ((input.currency ?? "INR") !== "INR") return { error: PERMANENT(`Shiprocket domestic orders must be in INR (got ${input.currency}).`, "CURRENCY") };
+  if (shiprocketPhone(input.shipTo.phone ?? "").length !== 10) {
+    return { error: PERMANENT("The delivery phone number must be a valid 10-digit Indian mobile number.", "BAD_PHONE") };
+  }
+  if (!/^\d{6}$/.test(input.shipTo.pincode ?? "")) return { error: PERMANENT("The delivery pincode must be 6 digits.", "BAD_PINCODE") };
+  if (input.items.some((i) => !(i.quantity > 0) || !((i.unitPrice ?? 0) >= 0))) {
+    return { error: PERMANENT("Every item needs a positive quantity and a price.", "BAD_ITEMS") };
+  }
 
   const a = input.shipTo;
   const [first, ...rest] = a.name.trim().split(/\s+/);
@@ -305,10 +317,13 @@ async function createShipment(input: CreateShipmentInput): Promise<CreateShipmen
   }
   const waybill = awbData.awb_code;
 
-  // 4. Pickup + label: best-effort. The AWB already makes it a booking; an
-  // operator can request either again from the Shiprocket panel.
-  const pickup = await call({ method: "POST", path: "/v1/external/courier/generate/pickup", body: { shipment_id: [Number(providerShipmentId)] } });
-  const pickupOk = !isError(pickup) && pickup.status === 200 && (pickup.body as { pickup_status?: number })?.pickup_status === 1;
+  // 4. Pickup (separate opt-in, SHIPROCKET_PICKUP_ENABLED) + label, both
+  // best-effort: the AWB already makes it a booking, and an operator can
+  // request pickup later (POST /api/admin/orders/:id/shipment/pickup).
+  const pickup = env.shiprocketPickupEnabled
+    ? await requestPickup({ providerShipmentId })
+    : { ok: false, raw: "pickup not requested (SHIPROCKET_PICKUP_ENABLED is off)" };
+  const pickupOk = pickup.ok;
   const label = await call<{ label_created?: number; label_url?: string }>({ method: "POST", path: "/v1/external/courier/generate/label", body: { shipment_id: [Number(providerShipmentId)] } });
   const labelUrl = !isError(label) && label.body?.label_created === 1 ? label.body.label_url : undefined;
 
@@ -324,8 +339,29 @@ async function createShipment(input: CreateShipmentInput): Promise<CreateShipmen
     trackingUrl: trackingUrl(waybill),
     labelUrl,
     stage: pickupOk ? "booked" : "awb_assigned",
-    raw: { awb: awbRes.body, pickup: isError(pickup) ? pickup.error : pickup.body, label: isError(label) ? label.error : label.body },
+    raw: { awb: awbRes.body, pickup: pickup.raw, label: isError(label) ? label.error : label.body },
   };
+}
+
+/**
+ * Requests courier pickup for a shipment that already has its AWB (official
+ * docs: "Generate Pickup" — one shipment_id per call, AWB must exist).
+ * Gated like every other write.
+ */
+async function requestPickup(ref: ShipmentRef): Promise<{ ok: boolean; scheduledFor?: string; raw: unknown; error?: ShippingError }> {
+  const blocked = bookingBlockedReason();
+  if (blocked) return { ok: false, raw: null, error: PERMANENT(blocked, "BOOKING_DISABLED") };
+  if (!ref.providerShipmentId) return { ok: false, raw: null, error: PERMANENT("No Shiprocket shipment id for this booking.") };
+  const res = await call<{ pickup_status?: number; response?: { pickup_scheduled_date?: string }; message?: string }>({
+    method: "POST",
+    path: "/v1/external/courier/generate/pickup",
+    body: { shipment_id: [Number(ref.providerShipmentId)] },
+  });
+  if (isError(res)) return { ok: false, raw: null, error: res.error };
+  if (res.status === 200 && res.body?.pickup_status === 1) {
+    return { ok: true, scheduledFor: res.body.response?.pickup_scheduled_date, raw: res.body };
+  }
+  return { ok: false, raw: res.body, error: classifyStatus(res.status === 200 ? 400 : res.status, res.body) };
 }
 
 function cancelOutcomeFrom(status: number, body: unknown): StructuredCancelResult {
@@ -381,12 +417,18 @@ async function trackShipment(input: { waybill: string }): Promise<TrackingResult
   return { ok: true, events, raw: res.body };
 }
 
-/** The status code Shiprocket currently reports for an AWB (re-confirmation). */
-export async function currentShiprocketStatusCode(awb: string): Promise<number | null> {
+/**
+ * Re-confirms a status against Shiprocket's tracking API (read-only): true if
+ * the shipment's current status code is `code`, or its activity history
+ * already contains it. Null when tracking can't be read right now.
+ */
+export async function confirmShiprocketStatus(awb: string, code: string): Promise<boolean | null> {
   const res = await call<SrTrackResponse>({ method: "GET", path: `/v1/external/courier/track/awb/${encodeURIComponent(awb)}` });
   if (isError(res) || res.status !== 200) return null;
-  const code = res.body?.tracking_data?.shipment_status;
-  return typeof code === "number" ? code : null;
+  const t = res.body?.tracking_data;
+  if (!t || t.track_status !== 1) return null;
+  if (String(t.shipment_status) === code) return true;
+  return (t.shipment_track_activities ?? []).some((a) => String(a["sr-status"]) === code);
 }
 
 /** Tracking webhook payload (official docs, "Webhooks"). */
@@ -429,6 +471,7 @@ export const shiprocketProvider: ShippingProvider = {
   },
   checkServiceability,
   findExisting,
+  requestPickup,
   trackingUrl,
   normalizeStatus: parseShiprocketWebhook,
 };

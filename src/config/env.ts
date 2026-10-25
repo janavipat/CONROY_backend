@@ -85,12 +85,19 @@ const EnvSchema = z.object({
   // local demos with no Razorpay keys; never enable in production.
   PAYMENTS_ALLOW_DEMO_CHECKOUT: z.enum(["true", "false"]).default("false"),
 
-  // Signed customer sessions (issued on OTP verification). Required for the
-  // customer order/return/address endpoints when CUSTOMER_AUTH_REQUIRED=true.
+  // Signed customer sessions (issued on OTP verification). At least 32
+  // characters; required in production when CUSTOMER_AUTH_MODE=enforce.
   CUSTOMER_SESSION_SECRET: z.string().trim().default(""),
   CUSTOMER_SESSION_TTL_DAYS: z.coerce.number().int().positive().default(30),
-  // "false" restores the legacy phone-only behaviour (rollback switch).
-  CUSTOMER_AUTH_REQUIRED: z.enum(["true", "false"]).default("true"),
+  // Staged rollout of customer authentication on the order, return, address,
+  // profile and checkout endpoints:
+  //   off     — legacy: identity is whatever phone the request carries
+  //   soft    — DEFAULT. A valid signed session is honoured and its phone
+  //             wins; a request without one works as before (so the current
+  //             frontend keeps working). A signed session that is tampered
+  //             or expired is rejected.
+  //   enforce — a valid signed session is required (final state)
+  CUSTOMER_AUTH_MODE: z.enum(["off", "soft", "enforce"]).default("soft"),
 
   // SMTP (welcome/transactional email). Unset → emails are logged, not sent.
   SMTP_HOST: z.string().default(""),
@@ -148,6 +155,9 @@ const EnvSchema = z.object({
   // Second, independent switch for anything that creates/cancels a real
   // shipment. Read-only calls (tracking, serviceability) don't need it.
   SHIPROCKET_LIVE_BOOKING_ENABLED: z.enum(["true", "false"]).default("false"),
+  // Pickup requests are a separate opt-in (default off): booking stops at AWB
+  // assignment and an operator requests pickup via the admin API.
+  SHIPROCKET_PICKUP_ENABLED: z.enum(["true", "false"]).default("false"),
   SHIPROCKET_API_URL: z.string().trim().default("https://apiv2.shiprocket.in"),
   // API user (Settings → API → Add New API User) — not the main panel login.
   SHIPROCKET_API_EMAIL: z.string().trim().default(""),
@@ -201,10 +211,23 @@ if (!parsed.data.ADMIN_KEY) {
   console.warn("⚠️  ADMIN_KEY is not set — the /admin API is OPEN. Set it before deploying.\n");
 }
 
-if (parsed.data.CUSTOMER_AUTH_REQUIRED === "true" && !parsed.data.CUSTOMER_SESSION_SECRET) {
-  console.warn(
-    "⚠️  CUSTOMER_SESSION_SECRET is not set — customer order/return/address endpoints will refuse every request.\n",
-  );
+const isProduction = parsed.data.NODE_ENV === "production";
+/** Shorter secrets are treated as absent: an HMAC key must not be guessable. */
+const sessionSecretOk = parsed.data.CUSTOMER_SESSION_SECRET.length >= 32;
+
+if (parsed.data.CUSTOMER_AUTH_MODE === "enforce" && !sessionSecretOk) {
+  if (isProduction) {
+    // Fail closed and loudly at boot, rather than rejecting every checkout.
+    console.error("❌ CUSTOMER_AUTH_MODE=enforce requires CUSTOMER_SESSION_SECRET (at least 32 characters).");
+    process.exit(1);
+  }
+  console.warn("⚠️  CUSTOMER_AUTH_MODE=enforce without a usable CUSTOMER_SESSION_SECRET — customer endpoints will return 503.\n");
+} else if (parsed.data.CUSTOMER_AUTH_MODE === "soft" && !sessionSecretOk) {
+  console.warn("⚠️  CUSTOMER_SESSION_SECRET is missing or under 32 characters — signed sessions are off (soft mode acts as off).\n");
+}
+
+if (isProduction && parsed.data.OTP_MOCK !== "false") {
+  console.warn('⚠️  OTP_MOCK is not "false" in production — ignored: OTP test mode is never enabled in production.\n');
 }
 
 if (parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true" && parsed.data.NODE_ENV === "production") {
@@ -228,9 +251,15 @@ export const env = {
   isProd: parsed.data.NODE_ENV === "production",
   // OTP is sent either directly via Twilio (TWILIO_* set) or by Supabase phone
   // auth. Force mock OTP unless a real provider is configured, or OTP_MOCK≠false.
-  otpMock: parsed.data.OTP_MOCK !== "false" || !realOtpProvider,
-  customerAuthRequired: parsed.data.CUSTOMER_AUTH_REQUIRED === "true",
+  // OTP test mode (a fixed code, nothing sent) is NEVER on in production,
+  // whatever OTP_MOCK says: with signed sessions it would let anyone sign in
+  // as any phone number. Production without a real provider falls through to
+  // Supabase phone auth, which fails closed.
+  otpMock: !isProduction && (parsed.data.OTP_MOCK !== "false" || !realOtpProvider),
+  customerAuthMode: parsed.data.CUSTOMER_AUTH_MODE,
+  sessionSecretOk,
   demoCheckoutAllowed: parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true",
   shiprocketLiveBookingAllowed:
     parsed.data.SHIPROCKET_MODE === "live" && parsed.data.SHIPROCKET_LIVE_BOOKING_ENABLED === "true",
+  shiprocketPickupEnabled: parsed.data.SHIPROCKET_PICKUP_ENABLED === "true",
 };

@@ -25,6 +25,8 @@ export interface CreateShipmentInput {
   /** Billing email; couriers like Shiprocket require one. */
   email?: string;
   paymentMode: "prepaid" | "cod";
+  /** ISO currency of the order. Couriers here are domestic (INR only). */
+  currency?: string;
   /** Required when paymentMode is "cod". */
   codAmount?: number;
   items: ShipmentItem[];
@@ -201,6 +203,11 @@ export interface ShippingProvider {
    * none exists or the courier can't answer.
    */
   findExisting(externalRef: string): Promise<CreateShipmentResult | null>;
+  /**
+   * Requests courier pickup for an already-booked shipment (couriers that
+   * separate AWB assignment from pickup). Absent for single-call couriers.
+   */
+  requestPickup?(ref: ShipmentRef): Promise<{ ok: boolean; scheduledFor?: string; raw: unknown; error?: ShippingError }>;
   /** Public tracking page for an AWB, if the courier has one. */
   trackingUrl(waybill: string): string | undefined;
   /** Normalizes one raw webhook/poll event into this project's status model. */

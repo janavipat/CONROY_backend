@@ -3,11 +3,10 @@ import { z } from "zod";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { createShipmentForOrder } from "../services/shipping/createShipment.js";
-import { runDueShipmentJobs } from "../services/shipping/jobs.js";
-import { pollActiveShipments } from "../services/shipping/poll.js";
-import { reconcilePendingPayments } from "../services/payments/razorpayPayments.js";
+import { runMaintenancePass } from "../services/cron.js";
 import { defaultProviderName, getProvider, providerForShipment } from "../lib/shipping/registry.js";
 import { buildPackage } from "../lib/shipping/package.js";
+import { writeWithOptionalColumns } from "../lib/dbCompat.js";
 
 const createShipmentBody = z.object({ provider: z.enum(["delhivery", "shiprocket"]).optional() }).default({});
 
@@ -70,6 +69,34 @@ export async function trackShipmentForOrder(req: Request, res: Response) {
   });
 }
 
+/**
+ * POST /api/admin/orders/:orderId/shipment/pickup — asks the courier holding
+ * the shipment to schedule pickup (Shiprocket separates this from AWB
+ * assignment; automatic pickup is off unless SHIPROCKET_PICKUP_ENABLED).
+ * Subject to the same live-booking switches as booking itself.
+ */
+export async function requestPickupAction(req: Request, res: Response) {
+  const { orderId } = req.params;
+  const { data: row, error } = await supabaseAdmin.from("shipments").select("*").eq("order_id", orderId).maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!row?.waybill) throw new ApiError(404, "This order has no booked shipment.");
+  const provider = providerForShipment(row);
+  if (!provider.requestPickup) throw new ApiError(400, `${provider.name} schedules pickup at booking; nothing to request.`);
+  const result = await provider.requestPickup({
+    waybill: row.waybill as string,
+    providerOrderId: (row.provider_order_id as string) ?? undefined,
+    providerShipmentId: (row.provider_shipment_id as string) ?? undefined,
+  });
+  if (result.ok) {
+    await writeWithOptionalColumns(
+      { stage: "booked", status: "Pickup Booked", pickup_scheduled_at: result.scheduledFor ?? null, last_error: null, updated_at: new Date().toISOString() },
+      ["stage", "pickup_scheduled_at", "last_error"],
+      (r) => supabaseAdmin.from("shipments").update(r).eq("id", row.id as string),
+    );
+  }
+  res.status(result.ok ? 200 : 422).json({ ok: result.ok, message: result.ok ? "Pickup requested." : result.error?.message, data: { scheduledFor: result.scheduledFor ?? null } });
+}
+
 const serviceabilityQuery = z.object({
   pincode: z.string().regex(/^\d{6}$/, "Enter a 6-digit pincode"),
   cod: z.enum(["true", "false", "1", "0"]).optional(),
@@ -99,11 +126,9 @@ export async function checkServiceabilityAction(req: Request, res: Response) {
 
 /**
  * POST /api/admin/shipments/drain — runs everything the daily cron runs:
- * payment reconciliation, due shipment jobs, then tracking polls.
+ * due shipment jobs first, then payment reconciliation and tracking polls,
+ * each isolated so one failing can't stop the others.
  */
 export async function drainShipmentJobs(_req: Request, res: Response) {
-  const payments = await reconcilePendingPayments();
-  const result = await runDueShipmentJobs();
-  const polled = await pollActiveShipments();
-  res.json({ ok: true, ...result, payments, polled });
+  res.json({ ok: true, ...(await runMaintenancePass()) });
 }

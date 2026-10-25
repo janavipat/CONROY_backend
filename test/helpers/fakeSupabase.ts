@@ -20,6 +20,7 @@ const UNIQUE: Record<string, string[][]> = {
   shipment_events: [["waybill", "status", "occurred_at"]],
   payment_intents: [["razorpay_order_id"]],
   shipment_jobs: [["order_id", "kind"]],
+  payment_anomalies: [["kind", "razorpay_payment_id"]],
 };
 
 const DEFAULTS: Record<string, () => Row> = {
@@ -42,6 +43,8 @@ function cmp(a: unknown, b: unknown): number {
 }
 
 function parseScalar(v: string): unknown {
+  // PostgREST: a double-quoted value is taken literally (reserved chars allowed).
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) return v.slice(1, -1);
   if (v === "null") return null;
   if (v === "true") return true;
   if (v === "false") return false;
@@ -68,6 +71,19 @@ export class FakeSupabase {
   missingTables = new Set<string>();
   /** Every write, for assertions. */
   log: { table: string; op: string; payload?: unknown }[] = [];
+  /** Next matching operation returns this error (failure injection). */
+  failures: { table: string; op: string; error: PgError; remaining: number }[] = [];
+
+  failNext(table: string, op: "select" | "insert" | "update" | "delete" | "upsert", error: PgError = { code: "XX000", message: "injected failure" }, times = 1) {
+    this.failures.push({ table, op, error, remaining: times });
+  }
+
+  takeFailure(table: string, op: string): PgError | null {
+    const f = this.failures.find((x) => x.table === table && x.op === op && x.remaining > 0);
+    if (!f) return null;
+    f.remaining--;
+    return f.error;
+  }
 
   table(name: string): Row[] {
     if (!this.tables.has(name)) this.tables.set(name, []);
@@ -215,6 +231,8 @@ class Query implements PromiseLike<{ data: unknown; error: PgError | null }> {
       return { data: null, error: { code: "PGRST205", message: `Could not find the table 'public.${this.name}' in the schema cache` } };
     }
     const table = db.table(this.name);
+    const injected = db.takeFailure(this.name, this.op);
+    if (injected) return { data: null, error: injected };
 
     if (this.op === "select") return this.shape(this.matching());
 

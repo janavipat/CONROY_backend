@@ -133,7 +133,7 @@ test("T8: amount mismatch → not paid, recorded on the intent for a refund deci
   assert.equal(res.status, 400);
   assert.equal(w.db.rows("orders").length, 0);
   const [intent] = w.db.rows("payment_intents");
-  assert.equal(intent.status, "failed");
+  assert.equal(intent.status, "needs_review", "kept out of automatic retries for a person");
   assert.match(String(intent.last_error), /MISMATCH/);
 });
 

@@ -93,6 +93,10 @@ export class RazorpayStub {
 export class DelhiveryStub {
   creates: Record<string, unknown>[] = [];
   cancels: string[] = [];
+  /** Waybills looked up through the tracking API. */
+  trackCalls: string[] = [];
+  /** Bookings Delhivery "already has" for an order id (ref_ids lookups). */
+  existingByRef = new Map<string, string>();
   /** Next cancel reply; default success. */
   cancelReply: { status: number; body: unknown } = { status: 200, body: { status: "Success" } };
   private n = 0;
@@ -112,8 +116,14 @@ export class DelhiveryStub {
         return json(this.cancelReply.body, this.cancelReply.status);
       }
       if (req.method === "GET" && p === "/api/v1/packages/json/") {
-        // ref_ids lookups find nothing (unverified endpoint → treated as none).
-        return json({ ShipmentData: [] });
+        const waybill = req.url.searchParams.get("waybill");
+        if (waybill) {
+          this.trackCalls.push(waybill);
+          return json({ ShipmentData: [{ Shipment: { AWB: waybill, Status: { Status: "In Transit", StatusType: "IT", StatusDateTime: "2026-10-24T10:00:00Z", StatusLocation: "Ahmedabad Hub" }, Scans: [{ ScanDetail: { Scan: "Manifested", ScanType: "UD", ScanDateTime: "2026-10-23T09:00:00Z", ScannedLocation: "Ahmedabad" } }] } }] });
+        }
+        const ref = req.url.searchParams.get("ref_ids");
+        const awb = ref ? this.existingByRef.get(ref) : undefined;
+        return json({ ShipmentData: awb ? [{ Shipment: { AWB: awb, ReferenceNo: ref, Status: { Status: "Manifested" } } }] : [] });
       }
       return json({ error: "unhandled" }, 404);
     });
