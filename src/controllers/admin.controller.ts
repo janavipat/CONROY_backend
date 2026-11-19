@@ -614,7 +614,13 @@ export async function purgeAdminOrder(req: Request, res: Response) {
 interface UserRow {
   phone: string;
   email: string | null;
+  /** Set at signup and by "edit name" on the account page. */
+  full_name?: string | null;
   created_at: string;
+}
+
+function cleanName(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
 /** GET /api/admin/customers — signed-up customers + their order count & spend. */
@@ -629,10 +635,16 @@ export async function listCustomers(_req: Request, res: Response) {
   // what the customer actually paid — matching how the Accounts page totals
   // revenue. Summing the gross subtotal here would overstate every buyer by
   // whatever the promotion took off.
-  let spendQuery = supabaseAdmin.from("orders").select("phone, subtotal, discount");
+  // Newest first, so the first name seen per phone is the latest one typed at
+  // checkout.
+  let spendQuery = supabaseAdmin
+    .from("orders")
+    .select("phone, subtotal, discount, full_name, created_at")
+    .order("created_at", { ascending: false });
   if (await softDeleteReady()) spendQuery = spendQuery.is("deleted_at", null);
   const { data: orders } = await spendQuery;
   const stats = new Map<string, { count: number; spent: number }>();
+  const checkoutName = new Map<string, string>();
   for (const o of orders ?? []) {
     const key = o.phone as string | null;
     if (!key) continue;
@@ -640,10 +652,16 @@ export async function listCustomers(_req: Request, res: Response) {
     cur.count += 1;
     cur.spent += ((o.subtotal as number) ?? 0) - ((o.discount as number) ?? 0);
     stats.set(key, cur);
+    const n = cleanName(o.full_name);
+    if (n && !checkoutName.has(key)) checkoutName.set(key, n);
   }
 
   const customers = ((users ?? []) as UserRow[]).map((u) => ({
     phone: u.phone,
+    // The account name first; failing that, the name on their latest order.
+    // Null when neither has one — the admin shows "Name not available" rather
+    // than a phone number or an invented name.
+    name: cleanName(u.full_name) ?? checkoutName.get(u.phone) ?? null,
     email: u.email,
     joinedAt: u.created_at,
     orderCount: stats.get(u.phone)?.count ?? 0,
