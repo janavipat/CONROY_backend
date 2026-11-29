@@ -83,7 +83,8 @@ export function createShiprocketMock(): ShiprocketMock {
   const unserviceable = new Set<string>();
 
   const ok = <T>(body: T, status = 200): SrResponse<T> => ({ status, body });
-  const now = () => new Date().toISOString().replace("T", " ").slice(0, 19);
+  // Shiprocket reports times in India time without a zone, like this.
+  const now = () => new Date(Date.now() + 5.5 * 3_600_000).toISOString().replace("T", " ").slice(0, 19);
 
   function findShipmentByAwb(awb: string) {
     return [...shipments.values()].find((s) => s.awb === awb);

@@ -63,7 +63,10 @@ test("booking follows the documented sequence and stores every Shiprocket detail
   assert.equal(row.shipping_charge, 61, "the chosen courier's quoted rate");
   assert.equal(row.actual_weight_g, 500, "applied weight reported at AWB assignment");
   assert.equal(row.pickup_status, "requested");
-  assert.ok(row.pickup_scheduled_at && row.pickup_token);
+  assert.ok(row.pickup_token);
+  // Shiprocket's India-time date is stored as a real instant (ISO, UTC).
+  assert.match(String(row.pickup_scheduled_at), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/);
+  assert.ok(Math.abs(Date.parse(String(row.pickup_scheduled_at)) - Date.now()) < 120_000, "not shifted by 5½ hours");
   assert.equal(row.stage, "booked");
   assert.equal(w.db.rows("orders")[0].fulfillment_status, "Manifested");
   assert.equal(blocked.length, 0, "no real network");

@@ -2,6 +2,7 @@ import { env } from "../../../../config/env.js";
 import type { CourierOption, PickupResult, ServiceabilityQuery, ServiceabilityResult, ShipmentRef, ShippingError } from "../../provider.js";
 import { gramsToKg } from "../../package.js";
 import { bookingBlockedReason, call, classifyStatus, isError, PERMANENT } from "./common.js";
+import { shiprocketTimeToIso } from "./status-map.js";
 
 /** Courier operations: serviceability + courier choice, AWB, pickup. */
 
@@ -142,7 +143,10 @@ export async function requestPickup(ref: ShipmentRef): Promise<PickupResult> {
   });
   if (isError(res)) return { ok: false, raw: null, error: res.error };
   if (res.status === 200 && res.body?.pickup_status === 1) {
-    return { ok: true, scheduledFor: res.body.response?.pickup_scheduled_date, token: res.body.response?.pickup_token_number, raw: res.body };
+    // Shiprocket's date is India time with no zone ("2021-12-10 12:39:54");
+    // stored as an instant so it isn't read as UTC.
+    const when = res.body.response?.pickup_scheduled_date;
+    return { ok: true, scheduledFor: shiprocketTimeToIso(when) ?? undefined, token: res.body.response?.pickup_token_number, raw: res.body };
   }
   return { ok: false, raw: res.body, error: classifyStatus(res.status === 200 ? 400 : res.status, res.body) };
 }
