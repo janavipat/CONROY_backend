@@ -18,7 +18,9 @@
     "clear-tracking-data": "tsx scripts/clear-tracking-data.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
-    "typecheck:test": "tsc -p tsconfig.test.json"
+    "typecheck:test": "tsc -p tsconfig.test.json",
+    "e2e:local": "tsx scripts/local-e2e.ts",
+    "check:migrations": "node scripts/check-migrations.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.4",

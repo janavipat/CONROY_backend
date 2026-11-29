@@ -43,14 +43,14 @@ test("T2: POST /orders as 'online' (no payment) is rejected — no paid order, n
   const res = await api(server.url, "POST", "/orders", { token: w.token(), body: { paymentMethod: "online", items: CART, shipAddress: SHIP_ADDRESS } });
   assert.equal(res.status, 400);
   assert.equal(w.db.rows("orders").length, 0);
-  assert.equal(w.delhivery.creates.length, 0);
+  assert.equal(w.srCreates().length, 0);
 });
 
 test("T3: COD is accepted as cod_pending and ships as COD", async () => {
   const res = await api(server.url, "POST", "/orders", { token: w.token(), body: { paymentMethod: "cod", items: CART, shipAddress: SHIP_ADDRESS } });
   assert.equal(res.status, 201);
   assert.equal(w.db.rows("orders")[0].status, "cod_pending");
-  assert.equal((w.delhivery.creates[0] as any).shipments[0].payment_mode, "COD");
+  assert.equal(w.srCreates()[0].payment_method, "COD");
 });
 
 test("T19: a 'paid' order without a verified payment is never shipped", async () => {
@@ -58,7 +58,7 @@ test("T19: a 'paid' order without a verified payment is never shipped", async ()
   const out = await createShipmentForOrder(order.id as string);
   assert.equal(out.ok, false);
   assert.equal(out.classification, "permanent");
-  assert.equal(w.delhivery.creates.length, 0);
+  assert.equal(w.srCreates().length, 0);
 });
 
 test("unauthenticated payment requests are refused", async () => {
@@ -107,7 +107,7 @@ test("happy path: verified, captured payment creates ONE paid order from the sto
   assert.equal(orders[0].razorpay_payment_id, pay.id);
   assert.equal(orders[0].subtotal, 1999);
   assert.deepEqual(w.db.rows("order_items").map((i) => i.quantity), [1], "stored cart, not the forged one");
-  assert.equal((w.delhivery.creates[0] as any).shipments[0].payment_mode, "Prepaid");
+  assert.equal(w.srCreates()[0].payment_method, "Prepaid");
   assert.equal(w.db.rows("payment_intents")[0].status, "paid");
 });
 
@@ -123,7 +123,7 @@ test("T10: duplicate verify (sequential and concurrent) → exactly one order an
   assert.equal(again.status, 200);
   assert.equal(again.body.idempotent, true);
   assert.equal(w.db.rows("orders").length, 1);
-  assert.equal(w.delhivery.creates.length, 1);
+  assert.equal(w.srCreates().length, 1);
 });
 
 test("T8: amount mismatch → not paid, recorded on the intent for a refund decision", async () => {
@@ -183,7 +183,7 @@ test("T11/T13: webhook before verify creates the order once; replays and the lat
   const v = await api(server.url, "POST", "/payments/razorpay/verify", { token: w.token(), body: verifyBody(orderId, pay.id) });
   assert.equal(v.status, 200);
   assert.equal(w.db.rows("orders").length, 1);
-  assert.equal(w.delhivery.creates.length, 1);
+  assert.equal(w.srCreates().length, 1);
   // The address captured with the intent made the webhook-created order shippable.
   assert.equal(w.db.rows("orders")[0].ship_pincode, SHIP_ADDRESS.pincode);
 });

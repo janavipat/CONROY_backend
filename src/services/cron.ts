@@ -21,9 +21,8 @@ async function isolated<T>(name: string, run: () => Promise<T>): Promise<CronSte
 /**
  * One maintenance pass — the daily cron and the admin "drain" button.
  *
- * Order matters: existing shipment jobs (today's Delhivery behaviour) run
- * FIRST, so nothing added later — payment reconciliation, Shiprocket polling
- * — can delay or prevent them. Each step is isolated: a failure in one is
+ * Order matters: shipment booking jobs run FIRST, so nothing else — payment
+ * reconciliation, Shiprocket tracking polls — can delay or prevent them. Each step is isolated: a failure in one is
  * reported, never thrown, and the remaining steps still run. Reconciliation
  * then gets its own time budget; a payment it confirms queues its shipment,
  * which the next pass (or the immediate attempt inside confirmation) books.

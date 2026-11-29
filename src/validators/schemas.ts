@@ -214,10 +214,10 @@ export const adminProductSchema = z.object({
   images: z
     .array(z.object({ src: z.string().url(), alt: z.string().max(200).optional().default("") }))
     .default([]),
-  // Shipping — needed for courier weight/volumetric-weight charges. Unset
-  // weight/dimensions just means the courier payload omits them (Delhivery
-  // accepts orders without exact dimensions); isShippable defaults true so
-  // existing products (all physical) don't need to be touched.
+  // Shipping. weightG is the product's own weight in grams — required before
+  // it can ship: a shipment is never booked with a guessed weight. The parcel's
+  // dimensions come from the configured packaging (SHIPPING_PACKAGES), not
+  // from per-product sizes. isShippable defaults true (every product is physical).
   weightG: z.coerce.number().int().nonnegative().nullable().optional(),
   lengthCm: z.coerce.number().nonnegative().nullable().optional(),
   widthCm: z.coerce.number().nonnegative().nullable().optional(),
@@ -330,7 +330,7 @@ export const FULFILLMENT_STATUSES = [
   "Processing",
   "Packed",
   // From here on, statuses are driven by courier events (see
-  // lib/shipping/providers/delhivery/status-map.ts) rather than set directly.
+  // lib/shipping/providers/shiprocket/status-map.ts) rather than set directly.
   "Manifested",
   "Shipped",
   "Out For Delivery",
@@ -349,7 +349,7 @@ export const FULFILLMENT_STATUSES = [
  * which left this list describing a window that had already closed by the time
  * anyone could act, and every real order answering 409 "can no longer be
  * cancelled". Manifested means a waybill exists, not that the parcel has been
- * collected: Delhivery accepts cancellation at this stage and the provider
+ * collected: Shiprocket accepts cancellation at this stage and the provider
  * already implements it.
  *
  * The line is drawn at the courier taking possession. From "Shipped" onward

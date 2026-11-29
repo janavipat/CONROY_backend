@@ -1,16 +1,15 @@
 import { supabaseAdmin } from "../../lib/supabase.js";
 import { ApiError } from "../../middleware/errors.js";
 import type { CreateShipmentResult, ProviderName, ShipAddress, ShippingProvider } from "../../lib/shipping/provider.js";
-import { defaultProviderName, getProvider, isProviderName } from "../../lib/shipping/registry.js";
-import { buildPackage, deriveSku } from "../../lib/shipping/package.js";
+import { activeProvider, isProviderName } from "../../lib/shipping/registry.js";
+import { buildPackage, deriveSku, type ShipmentPackage } from "../../lib/shipping/package.js";
 import { isMissingColumnError, writeWithOptionalColumns } from "../../lib/dbCompat.js";
 import { notifyOrderEvent } from "../../lib/orderNotifications.js";
-import { env } from "../../config/env.js";
 
 const REQUIRED_ADDRESS_FIELDS = ["ship_name", "ship_phone", "ship_line1", "ship_city", "ship_state", "ship_pincode"] as const;
 
-/** Columns added by shipping-v2.sql. Writes drop them if it isn't applied yet. */
-export const SHIPMENT_V2_COLUMNS = [
+/** Columns added by shipping-v2.sql / shipping-v3.sql. Writes drop them if not applied yet. */
+export const SHIPMENT_OPTIONAL_COLUMNS = [
   "provider_order_id",
   "provider_shipment_id",
   "courier_name",
@@ -22,6 +21,17 @@ export const SHIPMENT_V2_COLUMNS = [
   "cancelled_at",
   "last_error",
   "pickup_scheduled_at",
+  // shipping-v3.sql
+  "manifest_url",
+  "package_length_cm",
+  "package_breadth_cm",
+  "package_height_cm",
+  "package_box",
+  "shipping_charge",
+  "pickup_status",
+  "pickup_token",
+  "last_tracking_at",
+  "last_tracking_status",
 ] as const;
 
 /** A booking claim older than this is presumed abandoned (process killed). */
@@ -29,6 +39,12 @@ const BOOKING_STALE_MS = 5 * 60_000;
 
 /** Fulfilment states from which booking may move an order to Manifested. */
 const PRE_MANIFEST = ["Pending", "Confirmed", "Processing", "Packed"];
+
+/**
+ * Shipping charged to the customer, rupees. CONROY ships free — orders carry
+ * no shipping charge column — so this is the real value, not a placeholder.
+ */
+const CUSTOMER_SHIPPING_CHARGE = 0;
 
 export interface CreateShipmentOutcome {
   ok: boolean;
@@ -53,10 +69,8 @@ interface ShipmentRow {
   create_response?: unknown;
 }
 
-const label = (p: ProviderName) => (p === "delhivery" ? "Delhivery" : "Shiprocket");
-
 async function updateShipment(id: string, patch: Record<string, unknown>): Promise<void> {
-  const { error } = await writeWithOptionalColumns(patch, SHIPMENT_V2_COLUMNS, (row) =>
+  const { error } = await writeWithOptionalColumns(patch, SHIPMENT_OPTIONAL_COLUMNS, (row) =>
     supabaseAdmin.from("shipments").update(row).eq("id", id),
   );
   if (error) console.error(`Shipment ${id} update failed:`, error.message);
@@ -66,7 +80,8 @@ async function updateShipment(id: string, patch: Record<string, unknown>): Promi
  * Payment gate: the courier only ever receives orders whose payment state is
  * established. COD is confirmed at checkout; "paid" must carry the Razorpay
  * payment id written by the verified-payment path. A "paid" order without one
- * (the old unverified POST /orders path, or demo mode) is never shipped.
+ * (the old unverified POST /orders path, or demo mode) is never shipped, and
+ * neither is a failed, pending or cancelled payment.
  */
 export function paymentGate(order: Record<string, unknown>): string | null {
   if (order.status === "cod_pending") return null;
@@ -88,23 +103,34 @@ export function claimableFilter(staleBeforeIso: string): string {
 /**
  * Claims the shipment row for one booking attempt so two workers (checkout's
  * immediate attempt, the cron, the admin button) can't book the same order
- * twice. Returns "legacy" when shipping-v2.sql isn't applied (no claim column).
+ * twice.
  */
-async function claimBooking(shipmentId: string, provider: ProviderName): Promise<"claimed" | "busy" | "legacy"> {
+async function claimBooking(shipmentId: string): Promise<"claimed" | "busy" | "unmigrated"> {
   const now = new Date();
   const staleBefore = new Date(now.getTime() - BOOKING_STALE_MS).toISOString();
   const { data, error } = await supabaseAdmin
     .from("shipments")
-    .update({ stage: "booking", booking_started_at: now.toISOString(), provider })
+    .update({ stage: "booking", booking_started_at: now.toISOString(), provider: "shiprocket" })
     .eq("id", shipmentId)
     .or(claimableFilter(staleBefore))
     .select("id")
     .maybeSingle();
   if (error) {
-    if (isMissingColumnError(error)) return "legacy";
+    if (isMissingColumnError(error)) return "unmigrated";
     throw new ApiError(500, error.message);
   }
   return data ? "claimed" : "busy";
+}
+
+export interface CreateShipmentOptions {
+  /**
+   * Set by an operator (admin panel) to book an order whose shipment row is a
+   * Delhivery attempt from before the switch that never got an AWB, after
+   * checking in the Delhivery panel that nothing was booked there. Without it
+   * such an order is never re-booked automatically: Delhivery can no longer be
+   * asked, and a timed-out Delhivery create may have succeeded.
+   */
+  confirmNoDelhiveryBooking?: boolean;
 }
 
 /**
@@ -112,16 +138,13 @@ async function claimBooking(shipmentId: string, provider: ProviderName): Promise
  * checkout attempt and the cron worker all call this. Idempotent:
  *  1. a shipment row is inserted (or reused) BEFORE any courier call;
  *  2. the row is claimed, so concurrent attempts can't both book;
- *  3. after an earlier attempt, the courier is asked whether it already has a
+ *  3. after an earlier attempt, Shiprocket is asked whether it already has a
  *     booking for this order (a timed-out create may have succeeded) and the
  *     booking resumes from recorded progress instead of starting over;
  *  4. after booking, the order is re-read: if it was cancelled meanwhile, the
  *     courier booking is cancelled immediately and the order is left alone.
  */
-export async function createShipmentForOrder(
-  orderId: string,
-  opts: { provider?: ProviderName } = {},
-): Promise<CreateShipmentOutcome> {
+export async function createShipmentForOrder(orderId: string, opts: CreateShipmentOptions = {}): Promise<CreateShipmentOutcome> {
   const { data: order, error: oErr } = await supabaseAdmin
     .from("orders")
     .select("*, items:order_items(*)")
@@ -130,10 +153,8 @@ export async function createShipmentForOrder(
   if (oErr) throw new ApiError(500, oErr.message);
   if (!order) throw new ApiError(404, "Order not found.");
 
-  /*
-   * A cancelled order must never be handed to the courier. The create job is
-   * queued at checkout and survives independently of the order.
-   */
+  // A cancelled order must never be handed to the courier. The create job is
+  // queued at checkout and survives independently of the order.
   if (order.status === "cancelled" || order.fulfillment_status === "Cancelled") {
     return { ok: false, classification: "permanent", message: "Order is cancelled — no shipment was created." };
   }
@@ -149,7 +170,7 @@ export async function createShipmentForOrder(
     return {
       ok: false,
       classification: "permanent",
-      message: `Missing structured address field(s): ${missing.join(", ")}. This order predates the address migration or was placed before it — edit the order with the customer's full address first.`,
+      message: `Missing structured address field(s): ${missing.join(", ")}. Edit the order with the customer's full address first.`,
     };
   }
 
@@ -158,43 +179,32 @@ export async function createShipmentForOrder(
   if (existing?.waybill) {
     return {
       ok: true,
-      message: `Already shipped — waybill ${existing.waybill}.`,
+      message: `Already shipped — AWB ${existing.waybill}.`,
       alreadyShipped: true,
       waybill: existing.waybill as string,
       provider: isProviderName(existing.provider) ? existing.provider : "delhivery",
     };
   }
 
-  /*
-   * The courier is fixed by the row once it exists. The only exception is an
-   * explicit admin choice for a row that never reached any courier (no AWB,
-   * no courier order id) — e.g. moving a failed Delhivery attempt to
-   * Shiprocket during the pilot. The default is consulted for new rows only.
-   */
-  const rowProvider: ProviderName | undefined = existing
-    ? isProviderName(existing.provider)
-      ? existing.provider
-      : "delhivery"
-    : undefined;
-  let providerName: ProviderName = rowProvider ?? opts.provider ?? defaultProviderName();
-  if (existing && opts.provider && opts.provider !== rowProvider) {
-    const switched = await mayMoveToProvider(existing as ShipmentRow, orderId, opts.provider);
-    if (switched.adopt) {
-      // The old courier did book it after all: record that instead of re-booking.
-      const prior = switched.adopt;
-      return finalizeBooking(order, existing as ShipmentRow, getProvider(rowProvider ?? "delhivery"), prior, "Recovered an existing courier booking");
-    }
-    if (!switched.allowed) {
-      return { ok: false, classification: "permanent", provider: rowProvider, message: switched.reason ?? "This shipment can't be moved to another courier." };
-    }
-    providerName = opts.provider;
+  // A row from the Delhivery era (provider unset = written before the column
+  // was read, i.e. Delhivery). It has no AWB, but a Delhivery create that
+  // timed out may still have booked: only an operator can rule that out now.
+  const legacyAttempt = existing && existing.provider !== "shiprocket";
+  if (legacyAttempt && !opts.confirmNoDelhiveryBooking) {
+    return {
+      ok: false,
+      classification: "permanent",
+      provider: "delhivery",
+      message:
+        "This order has a Delhivery booking attempt from before the switch to Shiprocket. Check the Delhivery panel that nothing was booked for it, then book it with Shiprocket from the admin panel.",
+    };
   }
 
   let row = existing as ShipmentRow | null;
   if (!row) {
     const { data: inserted, error: insErr } = await supabaseAdmin
       .from("shipments")
-      .insert({ order_id: orderId, ref_no: orderId, status: "pending", provider: providerName })
+      .insert({ order_id: orderId, ref_no: orderId, status: "pending", provider: "shiprocket" })
       .select("*")
       .single();
     if (insErr) {
@@ -202,7 +212,7 @@ export async function createShipmentForOrder(
       if (insErr.code !== "23505") throw new ApiError(500, insErr.message);
       const { data: raced } = await supabaseAdmin.from("shipments").select("*").eq("order_id", orderId).maybeSingle();
       if (raced?.waybill) {
-        return { ok: true, message: `Already shipped — waybill ${raced.waybill}.`, alreadyShipped: true, waybill: raced.waybill as string };
+        return { ok: true, message: `Already shipped — AWB ${raced.waybill}.`, alreadyShipped: true, waybill: raced.waybill as string };
       }
       row = raced as ShipmentRow | null;
       if (!row) throw new ApiError(500, "Shipment row vanished during creation.");
@@ -211,19 +221,19 @@ export async function createShipmentForOrder(
     }
   }
   const shipmentId = row.id;
-  const provider = getProvider(providerName);
+  const provider = activeProvider();
 
   // Idempotency layer 2: one booking attempt at a time.
-  const claim = await claimBooking(shipmentId, providerName);
+  const claim = await claimBooking(shipmentId);
   if (claim === "busy") {
     return { ok: false, classification: "transient", message: "A booking for this order is already in progress." };
   }
-  if (claim === "legacy" && providerName !== "delhivery") {
-    return { ok: false, classification: "permanent", message: "Run supabase/shipping-v2.sql before booking with Shiprocket." };
+  if (claim === "unmigrated") {
+    return { ok: false, classification: "permanent", message: "Run supabase/shipping-v2.sql and shipping-v3.sql before booking with Shiprocket." };
   }
 
   try {
-    return await bookClaimed(order, row, provider, claim === "legacy");
+    return await bookClaimed(order, row, provider);
   } catch (err) {
     // Never leave a claim behind on an unexpected error.
     await updateShipment(shipmentId, { stage: "failed", booking_started_at: null });
@@ -231,65 +241,68 @@ export async function createShipmentForOrder(
   }
 }
 
-async function bookClaimed(
-  order: Record<string, unknown>,
-  row: ShipmentRow,
-  provider: ShippingProvider,
-  legacy: boolean,
-): Promise<CreateShipmentOutcome> {
+interface OrderItemRow {
+  product_handle: string;
+  title: string;
+  size: string;
+  price: number;
+  quantity: number;
+  sku?: string | null;
+  hsn?: string | null;
+}
+
+async function bookClaimed(order: Record<string, unknown>, row: ShipmentRow, provider: ShippingProvider): Promise<CreateShipmentOutcome> {
   const orderId = order.id as string;
   const shipmentId = row.id;
-  const name = label(provider.name);
 
-  // Idempotency layer 3: a previous attempt may have reached the courier.
-  // Any earlier attempt — including one abandoned mid-booking (a stale
-  // 'booking' claim we just took over) — may have reached the courier.
+  // Idempotency layer 3: any earlier attempt — including one abandoned
+  // mid-booking (a stale 'booking' claim we just took over) — may have
+  // reached Shiprocket.
   const previousAttempt = Boolean(row.status === "failed" || row.provider_order_id || row.stage);
   let resume = row.provider_order_id
     ? { providerOrderId: row.provider_order_id ?? undefined, providerShipmentId: row.provider_shipment_id ?? undefined }
     : undefined;
-  if (previousAttempt) {
+  if (previousAttempt && row.provider === "shiprocket") {
     const prior = await provider.findExisting(orderId).catch(() => null);
-    if (prior?.waybill) return finalizeBooking(order, row, provider, prior, "Recovered an existing courier booking");
+    if (prior?.waybill) return finalizeBooking(order, row, provider, prior, "Recovered an existing Shiprocket booking");
     if (prior?.providerOrderId) resume = { providerOrderId: prior.providerOrderId, providerShipmentId: prior.providerShipmentId };
   }
 
-  const items = (order.items as { product_handle: string; title: string; size: string; price: number; quantity: number; sku?: string | null }[]) ?? [];
-  if (!items.length) {
-    await updateShipment(shipmentId, { status: "failed", stage: "failed", booking_started_at: null, create_response: { error: "Order has no items." } });
-    return { ok: false, classification: "permanent", message: "Order has no items." };
-  }
+  const stop = async (message: string): Promise<CreateShipmentOutcome> => {
+    await updateShipment(shipmentId, {
+      status: "failed",
+      stage: "failed",
+      booking_started_at: null,
+      provider: "shiprocket",
+      create_response: { error: message },
+      last_error: message.slice(0, 1000),
+    });
+    return { ok: false, classification: "permanent", provider: "shiprocket", message };
+  };
+
+  const items = (order.items as OrderItemRow[]) ?? [];
+  if (!items.length) return stop("Order has no items.");
 
   const handles = [...new Set(items.map((i) => i.product_handle))];
   const { data: products } = await supabaseAdmin
     .from("products")
-    .select("handle, weight_g, is_shippable, length_cm, width_cm, height_cm, sku")
+    .select("handle, title, weight_g, is_shippable, sku")
     .in("handle", handles);
   const productByHandle = new Map((products ?? []).map((p) => [p.handle as string, p]));
 
+  const unknown = items.filter((i) => !productByHandle.has(i.product_handle));
+  if (unknown.length) return stop(`Order contains product(s) no longer in the catalogue: ${unknown.map((i) => i.title).join(", ")} — their weight can't be looked up.`);
   const unshippable = items.filter((i) => productByHandle.get(i.product_handle)?.is_shippable === false);
-  if (unshippable.length) {
-    const message = `Order contains non-shippable product(s): ${unshippable.map((i) => i.title).join(", ")}.`;
-    await updateShipment(shipmentId, { status: "failed", stage: "failed", booking_started_at: null, create_response: { error: message } });
-    return { ok: false, classification: "permanent", message };
-  }
+  if (unshippable.length) return stop(`Order contains non-shippable product(s): ${unshippable.map((i) => i.title).join(", ")}.`);
 
-  const pkg = buildPackage(
-    items.map((i) => {
-      const p = productByHandle.get(i.product_handle);
-      return {
-        quantity: i.quantity,
-        weightG: p?.weight_g as number | null,
-        lengthCm: p?.length_cm as number | null,
-        widthCm: p?.width_cm as number | null,
-        heightCm: p?.height_cm as number | null,
-      };
-    }),
+  const packed = buildPackage(
+    items.map((i) => ({ title: i.title, quantity: i.quantity, weightG: productByHandle.get(i.product_handle)?.weight_g as number | null })),
   );
+  if (!packed.ok) return stop(`Package details are incomplete: ${packed.errors.join(" ")}`);
+  const pkg = packed.pkg;
 
-  const subtotal = (order.subtotal as number) ?? 0;
-  const discount = (order.discount as number) ?? 0;
-  const declaredValue = subtotal - discount;
+  const subtotal = Number(order.subtotal ?? 0);
+  const discount = Number(order.discount ?? 0);
   const isCod = order.status === "cod_pending";
 
   const shipTo: ShipAddress = {
@@ -307,47 +320,69 @@ async function bookClaimed(
     orderId,
     orderDate: order.created_at as string | undefined,
     shipTo,
-    email: (order.email as string) || undefined,
+    // CONROY's checkout collects one address: billing is the delivery address.
+    email: await customerEmail(order),
     paymentMode: isCod ? "cod" : "prepaid",
-    codAmount: isCod ? declaredValue : undefined,
     currency: (order.currency as string) || "INR",
     items: items.map((i) => ({
       title: i.title,
       quantity: i.quantity,
       unitPrice: i.price,
       sku: i.sku || deriveSku(productByHandle.get(i.product_handle)?.sku as string | null, i.product_handle, i.size),
+      hsn: i.hsn ?? null,
     })),
-    declaredValue,
-    subTotal: subtotal,
+    itemsTotal: subtotal,
     discount,
+    shippingCharges: CUSTOMER_SHIPPING_CHARGE,
+    payable: subtotal - discount + CUSTOMER_SHIPPING_CHARGE,
     weightG: pkg.weightG,
     dimensionsCm: pkg.dimensionsCm,
     resume,
   });
 
   if (!result.ok) {
+    const message = result.error?.message ?? "Shiprocket rejected the shipment.";
     await updateShipment(shipmentId, {
       status: "failed",
-      declared_g: pkg.weightG,
-      create_response: result.raw ?? { error: result.error?.message },
+      provider: "shiprocket",
+      ...packageColumns(pkg),
+      create_response: result.raw ?? { error: message },
       // Keep partial progress so the retry resumes instead of re-creating.
       ...(result.providerOrderId ? { provider_order_id: result.providerOrderId, provider_shipment_id: result.providerShipmentId } : {}),
       stage: result.stage ?? "failed",
       booking_started_at: null,
-      last_error: (result.error?.message ?? `${name} rejected the shipment.`).slice(0, 500),
+      last_error: message.slice(0, 1000),
     });
-    return {
-      ok: false,
-      provider: provider.name,
-      classification: result.error?.classification ?? "transient",
-      message: result.error?.message ?? `${name} rejected the shipment.`,
-    };
+    return { ok: false, provider: "shiprocket", classification: result.error?.classification ?? "transient", message };
   }
 
-  const fallbackNote = pkg.usedFallbackWeight
-    ? ` Some items had no weight set; used a ${env.SHIPPING_FALLBACK_ITEM_WEIGHT_G}g default per unit.`
-    : "";
-  return finalizeBooking(order, row, provider, { ...result, raw: result.raw }, "Shipment created", pkg.weightG, fallbackNote, legacy);
+  return finalizeBooking(order, row, provider, result, "Shipment created", pkg);
+}
+
+/**
+ * The customer's email: the one given at checkout, otherwise the one on their
+ * own CONROY account (users.email, matched by the order's phone). Email is
+ * optional at checkout but Shiprocket requires one; both are the customer's
+ * real address — nothing is substituted. Undefined when neither exists.
+ */
+async function customerEmail(order: Record<string, unknown>): Promise<string | undefined> {
+  const own = String(order.email ?? "").trim();
+  if (own) return own;
+  const phone = String(order.phone ?? "").trim();
+  if (!phone) return undefined;
+  const { data } = await supabaseAdmin.from("users").select("email").eq("phone", phone).maybeSingle();
+  const account = String(data?.email ?? "").trim();
+  return account || undefined;
+}
+
+function packageColumns(pkg: ShipmentPackage): Record<string, unknown> {
+  return {
+    declared_g: pkg.weightG,
+    package_length_cm: pkg.dimensionsCm.length,
+    package_breadth_cm: pkg.dimensionsCm.breadth,
+    package_height_cm: pkg.dimensionsCm.height,
+    package_box: pkg.boxCode,
+  };
 }
 
 /** Records a successful booking, then guards against a cancellation that landed meanwhile. */
@@ -357,24 +392,29 @@ async function finalizeBooking(
   provider: ShippingProvider,
   result: CreateShipmentResult,
   verb: string,
-  declaredG?: number,
-  note = "",
-  legacy = false,
+  pkg?: ShipmentPackage,
 ): Promise<CreateShipmentOutcome> {
   const orderId = order.id as string;
   const waybill = result.waybill!;
 
   await updateShipment(row.id, {
     waybill,
-    status: result.status || "Manifested",
-    ...(declaredG ? { declared_g: declaredG } : {}),
+    provider: "shiprocket",
+    status: result.status || "AWB Assigned",
+    ...(pkg ? packageColumns(pkg) : {}),
+    ...(result.appliedWeightKg ? { actual_weight_g: Math.round(result.appliedWeightKg * 1000) } : {}),
     create_response: result.raw,
     provider_order_id: result.providerOrderId ?? null,
     provider_shipment_id: result.providerShipmentId ?? null,
-    courier_name: result.courierName ?? (provider.name === "delhivery" ? "Delhivery" : null),
+    courier_name: result.courierName ?? null,
     courier_id: result.courierId ?? null,
     tracking_url: result.trackingUrl ?? provider.trackingUrl(waybill) ?? null,
     ...(result.labelUrl ? { label_url: result.labelUrl } : {}),
+    ...(result.manifestUrl ? { manifest_url: result.manifestUrl } : {}),
+    ...(result.shippingCharge !== undefined ? { shipping_charge: result.shippingCharge } : {}),
+    pickup_status: result.pickupStatus ?? "not_requested",
+    ...(result.pickupScheduledFor ? { pickup_scheduled_at: result.pickupScheduledFor } : {}),
+    ...(result.pickupToken ? { pickup_token: result.pickupToken } : {}),
     stage: result.stage ?? "booked",
     booking_started_at: null,
     last_error: null,
@@ -386,11 +426,8 @@ async function finalizeBooking(
     .select("status, fulfillment_status, deleted_at")
     .eq("id", orderId)
     .maybeSingle();
-  let cancelRequested = false;
-  if (!legacy) {
-    const { data: s } = await supabaseAdmin.from("shipments").select("cancel_requested_at").eq("id", row.id).maybeSingle();
-    cancelRequested = Boolean(s?.cancel_requested_at);
-  }
+  const { data: s } = await supabaseAdmin.from("shipments").select("cancel_requested_at").eq("id", row.id).maybeSingle();
+  const cancelRequested = Boolean(s?.cancel_requested_at);
   if (now?.status === "cancelled" || now?.fulfillment_status === "Cancelled" || now?.deleted_at || cancelRequested) {
     const cancel = await provider.cancelBooking({
       waybill,
@@ -408,17 +445,17 @@ async function finalizeBooking(
       return {
         ok: false,
         classification: "permanent",
-        provider: provider.name,
-        message: `The order was cancelled while it was being booked; the ${label(provider.name)} booking (${waybill}) was cancelled.`,
+        provider: "shiprocket",
+        message: `The order was cancelled while it was being booked; the Shiprocket booking (AWB ${waybill}) was cancelled.`,
       };
     }
-    console.error(`RECONCILE REQUIRED: order ${orderId} cancelled during booking but ${provider.name} AWB ${waybill} could not be cancelled (${cancel.outcome}: ${cancel.message ?? ""}).`);
+    console.error(`RECONCILE REQUIRED: order ${orderId} cancelled during booking but Shiprocket AWB ${waybill} could not be cancelled (${cancel.outcome}: ${cancel.message ?? ""}).`);
     await updateShipment(row.id, { stage: "cancel_failed" });
     return {
       ok: false,
       classification: "permanent",
-      provider: provider.name,
-      message: `The order was cancelled during booking and the courier booking ${waybill} could not be cancelled automatically — cancel it in the ${label(provider.name)} panel.`,
+      provider: "shiprocket",
+      message: `The order was cancelled during booking and the courier booking ${waybill} could not be cancelled automatically — cancel it in the Shiprocket panel.`,
     };
   }
 
@@ -430,44 +467,20 @@ async function finalizeBooking(
     .eq("id", orderId)
     .in("fulfillment_status", PRE_MANIFEST);
   if (orderUpdateErr) {
-    console.error(`Order ${orderId} shipped (waybill ${waybill}) but fulfillment_status update failed:`, orderUpdateErr.message);
+    console.error(`Order ${orderId} shipped (AWB ${waybill}) but fulfillment_status update failed:`, orderUpdateErr.message);
   }
 
-  // The customer's "it's on the way" message, with the tracking number. The
-  // once-per-order guard means the later Shipped scan won't repeat it.
-  void notifyOrderEvent("order_shipped", orderId, { waybill });
+  // The customer is told once: the Shiprocket order exists, and — through the
+  // approved "shipped" template — its AWB and tracking link. Each event is
+  // sent at most once per order (orderNotifications.ts).
+  const tracking = { waybill, courierName: result.courierName ?? null, trackingUrl: result.trackingUrl ?? provider.trackingUrl(waybill) ?? null };
+  void notifyOrderEvent("shipment_created", orderId, tracking);
+  void notifyOrderEvent("order_shipped", orderId, tracking);
 
   return {
     ok: true,
     waybill,
-    provider: provider.name,
-    message: `${verb} — waybill ${waybill}.${note}`,
+    provider: "shiprocket",
+    message: `${verb} — ${result.courierName ?? "courier"} AWB ${waybill}.`,
   };
-}
-
-/**
- * May an existing shipment row move to another courier (admin choice)?
- * Only a row that never reached any courier: no AWB, no courier order id, not
- * mid-booking — and, for Delhivery (whose create returns the AWB in one call,
- * so a timed-out create may have succeeded), only after asking Delhivery that
- * it really has no booking for this order.
- */
-async function mayMoveToProvider(
-  row: ShipmentRow,
-  orderId: string,
-  target: ProviderName,
-): Promise<{ allowed: boolean; reason?: string; adopt?: CreateShipmentResult }> {
-  if (row.waybill || row.provider_order_id) {
-    return { allowed: false, reason: `Already booked with ${row.provider ?? "delhivery"} — cancel it there first.` };
-  }
-  const startedAt = row.booking_started_at ? new Date(row.booking_started_at).getTime() : 0;
-  if (row.stage === "booking" && Date.now() - startedAt < BOOKING_STALE_MS) {
-    return { allowed: false, reason: "A booking is in progress for this order." };
-  }
-  const current = getProvider(isProviderName(row.provider) ? row.provider : "delhivery");
-  if (current.name !== target) {
-    const prior = await current.findExisting(orderId).catch(() => null);
-    if (prior?.waybill) return { allowed: false, adopt: prior };
-  }
-  return { allowed: true };
 }

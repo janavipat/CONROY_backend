@@ -111,7 +111,7 @@ export async function resolveCart(items: CartInput[]): Promise<ResolvedCart> {
  */
 /**
  * Structured delivery address, as collected by the checkout form. Courier
- * APIs (Delhivery) need these as individual fields — `shippingAddress` is
+ * APIs (Shiprocket) need these as individual fields — `shippingAddress` is
  * kept purely as the human-readable display string, never reverse-parsed.
  */
 export interface ShipAddress {

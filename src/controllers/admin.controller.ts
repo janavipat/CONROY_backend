@@ -3,6 +3,7 @@ import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { uploadProductImage } from "../lib/storage.js";
 import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
+import { providerForShipment, providerLabel } from "../lib/shipping/registry.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
@@ -360,12 +361,12 @@ export async function listAllOrders(_req: Request, res: Response) {
 
 /**
  * Attaches courier state to a batch of orders, so an order that never reached
- * Delhivery is identifiable from the list itself rather than only from its
+ * the courier is identifiable from the list itself rather than only from its
  * detail page.
  */
 async function withShipmentState(rows: Record<string, unknown>[]) {
   const [{ data: shipments }, { data: jobs }] = await Promise.all([
-    supabaseAdmin.from("shipments").select("order_id, waybill, status"),
+    supabaseAdmin.from("shipments").select("*"),
     supabaseAdmin
       .from("shipment_jobs")
       .select("order_id, kind, state, attempts, last_error")
@@ -377,6 +378,46 @@ async function withShipmentState(rows: Record<string, unknown>[]) {
   return rows.map((o) =>
     mapAdminOrder(o, shipmentBy.get(o.id as string), jobBy.get(o.id as string)),
   );
+}
+
+/**
+ * The shipment as the admin panel shows it. Every booking detail Shiprocket
+ * returned is here; historical Delhivery shipments keep their stored record
+ * (provider "delhivery") and a plain tracking-page link.
+ */
+function shipmentView(s: Record<string, unknown> | undefined) {
+  if (!s) return null;
+  const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
+  const provider = (s.provider as string) || "delhivery";
+  const waybill = (s.waybill as string) || null;
+  return {
+    provider,
+    providerLabel: providerLabel(provider),
+    shiprocketOrderId: (s.provider_order_id as string) || null,
+    shipmentId: (s.provider_shipment_id as string) || null,
+    courierName: (s.courier_name as string) || null,
+    courierId: (s.courier_id as string) || null,
+    awb: waybill,
+    trackingUrl: (s.tracking_url as string) || (waybill ? providerForShipment(s).trackingUrl(waybill) ?? null : null),
+    labelUrl: (s.label_url as string) || null,
+    manifestUrl: (s.manifest_url as string) || null,
+    packageWeightG: num(s.declared_g),
+    appliedWeightG: num(s.actual_weight_g),
+    packageDimensionsCm:
+      s.package_length_cm != null
+        ? { length: num(s.package_length_cm), breadth: num(s.package_breadth_cm), height: num(s.package_height_cm) }
+        : null,
+    packageBox: (s.package_box as string) || null,
+    shippingCharge: num(s.shipping_charge),
+    pickupStatus: (s.pickup_status as string) || null,
+    pickupScheduledAt: (s.pickup_scheduled_at as string) || null,
+    status: (s.status as string) || null,
+    stage: (s.stage as string) || null,
+    lastTrackingAt: (s.last_tracking_at as string) || null,
+    lastTrackingStatus: (s.last_tracking_status as string) || null,
+    lastError: (s.last_error as string) || null,
+    createdAt: (s.created_at as string) || null,
+  };
 }
 
 /** Shared mapper: a raw orders row (with joined items) → admin order shape. */
@@ -417,14 +458,15 @@ function mapAdminOrder(
      */
     /*
      * Courier sync state. `shipmentSynced` is the one an operator needs at a
-     * glance: false means this order exists here but not at Delhivery.
+     * glance: false means this order exists here but not at the courier.
      */
     waybill: (shipment?.waybill as string) || null,
     shipmentStatus: (shipment?.status as string) || null,
     shipmentJobState: (job?.state as string) || null,
     shipmentJobAttempts: (job?.attempts as number) ?? 0,
-    shipmentError: (job?.last_error as string) || null,
+    shipmentError: (job?.last_error as string) || (shipment?.last_error as string) || null,
     shipmentSynced: Boolean(shipment?.waybill),
+    shipment: shipmentView(shipment),
     /** Set while the order sits in Deleted Orders; null once restored. */
     deletedAt: (o.deleted_at as string) || null,
     deletedBy: (o.deleted_by as string) || null,
@@ -447,7 +489,27 @@ export async function getAdminOrder(req: Request, res: Response) {
     .eq("id", id)
     .single();
   if (error || !data) throw new ApiError(404, "Order not found.");
-  res.json({ ok: true, data: mapAdminOrder(data) });
+  const [{ data: shipment }, { data: job }] = await Promise.all([
+    supabaseAdmin.from("shipments").select("*").eq("order_id", id).maybeSingle(),
+    supabaseAdmin.from("shipment_jobs").select("order_id, kind, state, attempts, last_error").eq("order_id", id).eq("kind", "create").maybeSingle(),
+  ]);
+  // The tracking history, oldest first — what the courier reported, as received.
+  const { data: events } = shipment?.id
+    ? await supabaseAdmin.from("shipment_events").select("*").eq("shipment_id", shipment.id as string).order("occurred_at", { ascending: true })
+    : { data: [] };
+  res.json({
+    ok: true,
+    data: {
+      ...mapAdminOrder(data, shipment ?? undefined, job ?? undefined),
+      shipmentEvents: (events ?? []).map((e) => ({
+        status: e.status as string,
+        statusCode: (e.status_code as string) ?? null,
+        location: (e.location as string) ?? null,
+        remark: (e.remark as string) ?? null,
+        occurredAt: e.occurred_at as string,
+      })),
+    },
+  });
 }
 
 /**
@@ -460,7 +522,7 @@ export async function getAdminOrder(req: Request, res: Response) {
  *
  * The courier is still dealt with first, through the same integration the
  * customer cancellation uses — a deleted order must never leave a live booking
- * sitting in Delhivery One. A refusal aborts the delete and changes nothing.
+ * sitting at the courier. A refusal aborts the delete and changes nothing.
  */
 export async function deleteAdminOrder(req: Request, res: Response) {
   const { id } = req.params;
@@ -505,7 +567,7 @@ export async function deleteAdminOrder(req: Request, res: Response) {
   /*
    * The courier released these before the order was touched; recording it is
    * what stops the panel still showing a live waybill, and what makes a second
-   * Delete a no-op instead of a second cancellation request to Delhivery.
+   * Delete a no-op instead of a second cancellation request to the courier.
    */
   await markShipmentsCancelled(stop.stopped);
 

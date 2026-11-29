@@ -42,7 +42,7 @@ test("browser verify racing the webhook: both succeed (no 409), exactly one orde
   const results = await Promise.all([verify(orderId, pay.id), hook("payment.captured", orderId, pay.id), verify(orderId, pay.id), hook("order.paid", orderId, pay.id)]);
   for (const r of results) assert.ok([200, 201].includes(r.status), `status ${r.status}: ${JSON.stringify(r.body)}`);
   assert.equal(w.db.rows("orders").length, 1);
-  assert.equal(w.delhivery.creates.length, 1);
+  assert.equal(w.srCreates().length, 1);
 });
 
 test("webhook before delivery details exist → retried later (503), never an address-less order", async () => {
@@ -66,7 +66,7 @@ test("after the grace period the order is created anyway and flagged; verify lat
   assert.equal(w.db.rows("orders").length, 1);
   assert.equal(w.db.rows("orders")[0].ship_pincode, undefined);
   assert.equal(w.db.rows("payment_anomalies").filter((a) => a.kind === "missing_contact").length, 1);
-  assert.equal(w.delhivery.creates.length, 0, "can't ship without an address");
+  assert.equal(w.srCreates().length, 0, "can't ship without an address");
 
   const v = await verify(orderId, pay.id, { shipAddress: SHIP_ADDRESS });
   assert.equal(v.status, 200);

@@ -9,5 +9,15 @@ applyTestEnv(JSON.parse(process.argv[2] ?? "{}"));
 const { env } = await import("../../src/config/env.js");
 console.log(
   "PROBE " +
-    JSON.stringify({ otpMock: env.otpMock, mode: env.customerAuthMode, sessionSecretOk: env.sessionSecretOk, live: env.shiprocketLiveBookingAllowed, pickup: env.shiprocketPickupEnabled }),
+    JSON.stringify({
+      otpMock: env.otpMock,
+      mode: env.customerAuthMode,
+      sessionSecretOk: env.sessionSecretOk,
+      live: env.shiprocketLiveBookingAllowed,
+      liveApproved: env.shiprocketLiveApproved,
+      mockBlocked: env.shiprocketMockBlocked,
+      pickup: env.shiprocketPickupEnabled,
+      shiprocketMode: env.SHIPROCKET_MODE,
+      whatsapp: env.whatsappDelivery,
+    }),
 );

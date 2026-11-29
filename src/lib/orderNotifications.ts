@@ -1,6 +1,7 @@
 import { env } from "../config/env.js";
 import { supabaseAdmin } from "./supabase.js";
 import { sendWhatsappTemplate, whatsappSenderConfigured } from "./whatsapp.js";
+import type { TrackingMilestone } from "./shipping/provider.js";
 
 /**
  * WhatsApp notifications for the order lifecycle.
@@ -25,7 +26,16 @@ import { sendWhatsappTemplate, whatsappSenderConfigured } from "./whatsapp.js";
  *     `whatsapp_notifications` so support can answer "was the customer told?".
  */
 
-/** The lifecycle moments a customer is messaged about. */
+/**
+ * The lifecycle moments a customer is messaged about.
+ *
+ * The first seven have approved Meta templates. The Shiprocket tracking
+ * moments below them (shipment created, picked up, in transit, delivery
+ * exception) have NO approved template yet: in live delivery they are
+ * recorded as skipped and never sent; under simulation they are recorded
+ * with the message they would carry. Add a template name (env) once Meta
+ * approves one and it starts sending, with no code change.
+ */
 export type OrderEvent =
   | "order_confirmed"
   | "order_shipped"
@@ -33,7 +43,11 @@ export type OrderEvent =
   | "order_delivered"
   | "order_cancelled"
   | "refund_initiated"
-  | "refund_completed";
+  | "refund_completed"
+  | "shipment_created"
+  | "order_picked_up"
+  | "order_in_transit"
+  | "order_delivery_exception";
 
 /** Everything a template body can interpolate, resolved once per send. */
 interface NotificationContext {
@@ -47,6 +61,10 @@ interface NotificationContext {
   currency: string;
   /** Courier tracking number, or "" when there is no shipment yet. */
   waybill: string;
+  /** Courier Shiprocket assigned (e.g. "Xpressbees Surface"), or "". */
+  courierName: string;
+  /** Public tracking page, or "". */
+  trackingUrl: string;
   /** Cancellation reason, or "" when not a cancellation. */
   reason: string;
 }
@@ -58,6 +76,8 @@ const SAMPLE_CONTEXT: NotificationContext = {
   amount: "1,999",
   currency: "INR",
   waybill: "1234567890",
+  courierName: "Courier",
+  trackingUrl: "https://shiprocket.co/tracking/1234567890",
   reason: "Changed my mind",
 };
 
@@ -72,47 +92,89 @@ const SAMPLE_CONTEXT: NotificationContext = {
  */
 const TEMPLATES: Record<
   OrderEvent,
-  { name: string; params: (c: NotificationContext) => string[] }
+  {
+    name: string;
+    params: (c: NotificationContext) => string[];
+    /** The message as the customer would read it — for the simulation log. */
+    preview: (c: NotificationContext) => string;
+  }
 > = {
   // "Hi {{1}}, your CONROY order {{2}} is confirmed. Total {{3}}."
   order_confirmed: {
     name: env.WHATSAPP_TPL_ORDER_CONFIRMED,
     params: (c) => [c.name, c.orderRef, c.amount],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} is confirmed. Total ${c.amount}.`,
   },
   // "Hi {{1}}, your CONROY order {{2}} has shipped. Tracking: {{3}}."
+  // Sent when the AWB is generated — it is the "AWB generated" message.
   order_shipped: {
     name: env.WHATSAPP_TPL_ORDER_SHIPPED,
     params: (c) => [c.name, c.orderRef, c.waybill || "will be shared shortly"],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} has shipped. Tracking: ${c.waybill || "will be shared shortly"}.`,
   },
   // "Hi {{1}}, your CONROY order {{2}} is out for delivery today."
   order_out_for_delivery: {
     name: env.WHATSAPP_TPL_ORDER_OUT_FOR_DELIVERY,
     params: (c) => [c.name, c.orderRef],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} is out for delivery today.`,
   },
   // "Hi {{1}}, your CONROY order {{2}} has been delivered."
   order_delivered: {
     name: env.WHATSAPP_TPL_ORDER_DELIVERED,
     params: (c) => [c.name, c.orderRef],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} has been delivered.`,
   },
   // "Hi {{1}}, your CONROY order {{2}} has been cancelled."
   order_cancelled: {
     name: env.WHATSAPP_TPL_ORDER_CANCELLED,
     params: (c) => [c.name, c.orderRef],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} has been cancelled.`,
   },
   // "Hi {{1}}, the refund for order {{2}} of {{3}} has been initiated."
   refund_initiated: {
     name: env.WHATSAPP_TPL_REFUND_INITIATED,
     params: (c) => [c.name, c.orderRef, c.amount],
+    preview: (c) => `Hi ${c.name}, the refund for order ${c.orderRef} of ${c.amount} has been initiated.`,
   },
   // "Hi {{1}}, your refund of {{3}} for order {{2}} is complete."
   refund_completed: {
     name: env.WHATSAPP_TPL_REFUND_COMPLETED,
     params: (c) => [c.name, c.orderRef, c.amount],
+    preview: (c) => `Hi ${c.name}, your refund of ${c.amount} for order ${c.orderRef} is complete.`,
+  },
+
+  // ── Shiprocket tracking moments: no approved template yet ──────────────
+  // Variables are proposed for when templates are submitted to Meta.
+  shipment_created: {
+    name: env.WHATSAPP_TPL_SHIPMENT_CREATED,
+    params: (c) => [c.name, c.orderRef, c.courierName],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} is packed and booked with ${c.courierName || "our courier"}.`,
+  },
+  order_picked_up: {
+    name: env.WHATSAPP_TPL_ORDER_PICKED_UP,
+    params: (c) => [c.name, c.orderRef, c.courierName, c.waybill],
+    preview: (c) => `Hi ${c.name}, ${c.courierName || "the courier"} has picked up your CONROY order ${c.orderRef} (AWB ${c.waybill}). Track: ${c.trackingUrl}`,
+  },
+  order_in_transit: {
+    name: env.WHATSAPP_TPL_ORDER_IN_TRANSIT,
+    params: (c) => [c.name, c.orderRef, c.waybill, c.trackingUrl],
+    preview: (c) => `Hi ${c.name}, your CONROY order ${c.orderRef} is on its way (AWB ${c.waybill}). Track: ${c.trackingUrl}`,
+  },
+  order_delivery_exception: {
+    name: env.WHATSAPP_TPL_ORDER_DELIVERY_EXCEPTION,
+    params: (c) => [c.name, c.orderRef, c.courierName],
+    preview: (c) => `Hi ${c.name}, ${c.courierName || "the courier"} couldn't deliver your CONROY order ${c.orderRef}. They will try again — reply here if you need help.`,
   },
 };
 
-/** Every event name, for validation and for the admin templates report. */
-export const ORDER_EVENTS = Object.keys(TEMPLATES) as OrderEvent[];
+/** Every lifecycle event, including the ones without an approved template. */
+export const ALL_ORDER_EVENTS = Object.keys(TEMPLATES) as OrderEvent[];
+
+/**
+ * Events that have a template configured — what the admin templates report
+ * checks against Meta and the test button can send.
+ */
+export const ORDER_EVENTS = ALL_ORDER_EVENTS.filter((e) => TEMPLATES[e].name);
 
 /** The template name + expected variable count for one event. */
 export function templateSpec(event: OrderEvent): { name: string; variableCount: number } {
@@ -125,9 +187,15 @@ export function notifyLang(): string {
   return env.WHATSAPP_NOTIFY_LANG || env.WHATSAPP_TEMPLATE_LANG;
 }
 
-/** Lifecycle messaging is on only when a sender exists and it isn't disabled. */
+/** Messages are simulated (recorded, never sent) — the default outside production. */
+export const notificationsSimulated = env.whatsappDelivery === "simulate";
+
+/**
+ * Lifecycle messaging is on unless disabled. Live delivery also needs a
+ * configured sender; simulation needs nothing, because nothing is sent.
+ */
 export const notificationsEnabled =
-  whatsappSenderConfigured && env.WHATSAPP_NOTIFY_ENABLED !== "false";
+  env.WHATSAPP_NOTIFY_ENABLED !== "false" && (notificationsSimulated || whatsappSenderConfigured);
 
 /** Normalises a phone number to E.164, applying the default country code. */
 function toE164(raw: string): string {
@@ -167,6 +235,10 @@ interface OrderRow {
 export interface NotifyOverrides {
   /** Courier tracking number, for the "shipped" message. */
   waybill?: string | null;
+  /** Courier Shiprocket assigned, for tracking messages. */
+  courierName?: string | null;
+  /** Public tracking page, for tracking messages. */
+  trackingUrl?: string | null;
   /** Refund amount, when it differs from the order total (partial refunds). */
   amount?: number | null;
 }
@@ -198,6 +270,8 @@ function buildContext(order: OrderRow, overrides: NotifyOverrides): Notification
     amount: formatAmount(amount),
     currency: order.currency ?? "INR",
     waybill: overrides.waybill ?? "",
+    courierName: overrides.courierName ?? "",
+    trackingUrl: overrides.trackingUrl ?? "",
     reason: order.cancel_reason ?? "",
   };
 }
@@ -216,12 +290,19 @@ async function record(row: {
   event: OrderEvent;
   template: string;
   to_phone: string;
-  status: "sent" | "failed" | "skipped";
+  status: "sent" | "failed" | "skipped" | "simulated";
   message_id?: string | null;
   error?: string | null;
   params?: string[] | null;
+  /** Simulation only: the message text the customer would have received. */
+  preview?: string | null;
 }): Promise<boolean> {
-  const { error } = await supabaseAdmin.from("whatsapp_notifications").insert(row);
+  let { error } = await supabaseAdmin.from("whatsapp_notifications").insert(row);
+  // shipping-v3.sql adds `preview`; without it, keep the record anyway.
+  if (error && row.preview !== undefined && /preview/.test(error.message ?? "")) {
+    const { preview: _preview, ...rest } = row;
+    ({ error } = await supabaseAdmin.from("whatsapp_notifications").insert(rest));
+  }
   if (!error) return true;
 
   // 23505 = unique violation, i.e. this event already went out for this order.
@@ -253,17 +334,14 @@ export async function notifyOrderEvent(
     if (!row?.id) return;
 
     const template = TEMPLATES[event];
-    if (!template?.name) {
-      console.warn(`WhatsApp notify: no template configured for "${event}".`);
-      return;
-    }
+    if (!template) return;
 
     const rawPhone = row.phone || row.ship_phone || "";
     if (!rawPhone) {
       await record({
         order_id: row.id,
         event,
-        template: template.name,
+        template: template.name || "(none)",
         to_phone: "",
         status: "skipped",
         error: "Order has no phone number.",
@@ -272,7 +350,38 @@ export async function notifyOrderEvent(
     }
 
     const to = toE164(rawPhone);
-    const params = template.params(buildContext(row, overrides));
+    const context = buildContext(row, overrides);
+    const params = template.params(context);
+
+    // Simulation: record exactly what would be sent — recipient, template,
+    // variables and the rendered text — and never contact Meta. The same
+    // unique index (order_id, event) keeps it to one per order and event.
+    if (notificationsSimulated) {
+      const recorded = await record({
+        order_id: row.id,
+        event,
+        template: template.name || "(no approved template)",
+        to_phone: to,
+        status: "simulated",
+        params,
+        preview: template.preview(context),
+      });
+      if (recorded) console.log(`WhatsApp [simulated] ${event} for order ${row.id}`);
+      return;
+    }
+
+    if (!template.name) {
+      // A tracking moment without an approved template: never sent live.
+      await record({
+        order_id: row.id,
+        event,
+        template: "(none)",
+        to_phone: to,
+        status: "skipped",
+        error: "No approved WhatsApp template for this event.",
+      });
+      return;
+    }
 
     // Claim the send BEFORE calling Meta: the unique index is what makes two
     // concurrent courier scans produce one message instead of two. A failed
@@ -317,23 +426,25 @@ export async function notifyOrderEvent(
 }
 
 /**
- * Maps a fulfillment_status the courier moved an order to onto the event the
- * customer should hear about. Returns null for internal-only states (Packed,
- * Manifested, Attempt Failed …) that a shopper does not need a message for.
+ * Maps a courier tracking event onto the message the customer should get, or
+ * null for internal-only states (label generated, manifest, hub scans …).
+ * "Shipped" is not here: the shipped message goes out once, with the AWB,
+ * when the booking completes (createShipment.ts).
  */
-export function eventForFulfillmentStatus(status: string): OrderEvent | null {
-  switch (status) {
-    case "Shipped":
-      return "order_shipped";
-    case "Out For Delivery":
+export function eventForScan(scan: { milestone?: TrackingMilestone; internalStatus: string }): OrderEvent | null {
+  switch (scan.milestone) {
+    case "picked_up":
+      return "order_picked_up";
+    case "in_transit":
+      return "order_in_transit";
+    case "out_for_delivery":
       return "order_out_for_delivery";
-    case "Delivered":
+    case "delivered":
       return "order_delivered";
-    case "Cancelled":
-      return "order_cancelled";
-    default:
-      return null;
+    case "delivery_exception":
+      return "order_delivery_exception";
   }
+  return scan.internalStatus === "Cancelled" ? "order_cancelled" : null;
 }
 
 /** Sends one event with sample values, for the admin "test message" button. */

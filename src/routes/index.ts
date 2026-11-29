@@ -12,9 +12,12 @@ import {
   drainShipmentJobs,
   checkServiceabilityAction,
   requestPickupAction,
+  regenerateLabelAction,
+  generateManifestAction,
 } from "../controllers/shipping.controller.js";
 import { runShipmentJobs } from "../controllers/jobs.controller.js";
-import { delhiveryWebhook, courierEventsWebhook } from "../controllers/webhooks.controller.js";
+import { courierEventsWebhook } from "../controllers/webhooks.controller.js";
+import { mockShiprocketDocument } from "../controllers/devMock.controller.js";
 import { submitChat, listChat, setChatStatus, deleteChat } from "../controllers/chat.controller.js";
 import {
   listNotifications,
@@ -159,13 +162,14 @@ router.delete("/addresses/:id", requireCustomer("query.phone", "body.customerPho
 // POST: Vercel Cron Jobs always send a GET request, no way to configure that.
 router.get("/jobs/shipment/run", asyncHandler(runShipmentJobs));
 
-// Delhivery webhook — the path token is the auth (checked inside the handler).
-router.post("/webhooks/delhivery/:token", asyncHandler(delhiveryWebhook));
 // Shiprocket tracking webhook. Path deliberately avoids "sr", "kr",
 // "shiprocket" and "kartrocket", which Shiprocket refuses in webhook URLs.
 router.post("/webhooks/courier/ship-events", asyncHandler(courierEventsWebhook));
 // Razorpay payment webhook (payment.captured / order.paid / payment.failed).
 router.post("/webhooks/razorpay", asyncHandler(razorpayWebhook));
+// Simulated Shiprocket label/manifest PDFs. 404 unless SHIPROCKET_MODE=mock
+// outside production (checked inside the handler).
+router.get("/dev/shiprocket-mock/:kind/:file", asyncHandler(mockShiprocketDocument));
 
 // Analytics — public heartbeat from storefront visitors (live-visitor tracking)
 router.post("/track", asyncHandler(trackVisit));
@@ -289,6 +293,8 @@ router.get("/admin/orders/:orderId/shipment", asyncHandler(getShipmentForOrder))
 router.get("/admin/orders/:orderId/shipment/track", asyncHandler(trackShipmentForOrder));
 router.get("/admin/shipping/serviceability", asyncHandler(checkServiceabilityAction));
 router.post("/admin/orders/:orderId/shipment/pickup", asyncHandler(requestPickupAction));
+router.post("/admin/orders/:orderId/shipment/label", asyncHandler(regenerateLabelAction));
+router.post("/admin/orders/:orderId/shipment/manifest", asyncHandler(generateManifestAction));
 router.post("/admin/shipments/drain", asyncHandler(drainShipmentJobs));
 router.post("/admin/orders/:orderId/shipment", asyncHandler(createShipmentAction));
 router.get("/admin/customers", asyncHandler(listCustomers));

@@ -56,6 +56,13 @@ const EnvSchema = z.object({
   WHATSAPP_TPL_ORDER_CANCELLED: z.string().default("conroy_order_cancelled"),
   WHATSAPP_TPL_REFUND_INITIATED: z.string().default("conroy_refund_initiated"),
   WHATSAPP_TPL_REFUND_COMPLETED: z.string().default("conroy_refund_completed"),
+  // Shiprocket tracking moments. No template has been approved for these yet,
+  // so they default to empty: recorded under simulation, never sent live.
+  // Set the approved template's name here once Meta approves one.
+  WHATSAPP_TPL_SHIPMENT_CREATED: z.string().default(""),
+  WHATSAPP_TPL_ORDER_PICKED_UP: z.string().default(""),
+  WHATSAPP_TPL_ORDER_IN_TRANSIT: z.string().default(""),
+  WHATSAPP_TPL_ORDER_DELIVERY_EXCEPTION: z.string().default(""),
 
   // Twilio (OTP SMS provider, sent directly from the backend). Auth token is
   // SECRET — server-side only. TWILIO_FROM must be a Twilio-owned number (or use
@@ -118,45 +125,40 @@ const EnvSchema = z.object({
   // Admin panel key. Required as `x-admin-key` on /api/admin/* when set.
   ADMIN_KEY: z.string().default(""),
 
-  // Delhivery (courier). Set only in .env.local (local dev) and the Vercel
-  // dashboard (production) — never in the committed .env. Unset → shipment
-  // creation is disabled; nothing else in the app depends on these.
-  DELHIVERY_API_URL: z.string().default(""),
-  DELHIVERY_API_TOKEN: z.string().default(""),
-  DELHIVERY_CLIENT_NAME: z.string().default(""),
-  DELHIVERY_PICKUP_LOCATION: z.string().default(""),
-  // This Delhivery account has no shared-secret webhook signature available —
-  // the long random path segment IS the secret (spec's own fallback: "treat
-  // a long random path token as the minimum"). The webhook URL is
-  // /api/webhooks/delhivery/<this value>.
-  DELHIVERY_WEBHOOK_TOKEN: z.string().default(""),
-
   // Vercel Cron sends `Authorization: Bearer $CRON_SECRET` automatically when
   // this env var is set — used to verify /api/jobs/shipment/run isn't being
   // hit by anyone else.
   CRON_SECRET: z.string().default(""),
 
-  // ─── Shipping provider selection ───────────────────────────────────────
-  // Courier for NEW shipments only. Existing shipments always stay with the
-  // provider recorded on their row. Default keeps today's behaviour.
-  SHIPPING_PROVIDER_DEFAULT: z.enum(["delhivery", "shiprocket"]).default("delhivery"),
-  // Package used when products don't carry dimensions: "LxWxH" in cm.
-  SHIPPING_DEFAULT_PACKAGE_CM: z.string().default("32x26x6"),
-  // Per-unit weight used when a product has no weight_g (existing behaviour).
-  SHIPPING_FALLBACK_ITEM_WEIGHT_G: z.coerce.number().int().positive().default(650),
-  // Couriers that require a billing email get this when the shopper gave none.
-  SHIPPING_FALLBACK_EMAIL: z.string().default(""),
+  // ─── Shipping ──────────────────────────────────────────────────────────
+  // Shiprocket is the only courier integration. Delhivery's API integration
+  // has been retired; shipments booked with it before the switch keep their
+  // rows (provider = 'delhivery') and stay readable, nothing calls its API.
+  //
+  // The packed parcels CONROY ships in, as JSON. No defaults on purpose: a
+  // shipment is never booked with a guessed box or weight — until this is set
+  // (and every product has weight_g), booking stops with a clear error.
+  //   [{"code":"S","maxUnits":1,"lengthCm":30,"breadthCm":25,"heightCm":4,"boxWeightG":60}, …]
+  // The smallest box whose maxUnits covers the order's unit count is used.
+  SHIPPING_PACKAGES: z.string().default(""),
 
   // ─── Shiprocket ────────────────────────────────────────────────────────
-  // off  → provider disabled (default)
-  // mock → in-process fake API, no network — development and tests
-  // live → real API; BOOKING additionally needs SHIPROCKET_LIVE_BOOKING_ENABLED
-  SHIPROCKET_MODE: z.enum(["off", "mock", "live"]).default("off"),
+  // mock → in-process fake API, no network (default; development and tests)
+  // live → the real API. Shiprocket has no sandbox: live IS production data,
+  //        so outside NODE_ENV=production it additionally needs
+  //        SHIPROCKET_NONPROD_LIVE_APPROVED=true, and booking anything real
+  //        always needs SHIPROCKET_LIVE_BOOKING_ENABLED=true.
+  // off  → every Shiprocket call fails safely.
+  // In production, mock is refused for bookings (a fake AWB must never reach
+  // a real customer) — set live (plus the booking switch) or off there.
+  SHIPROCKET_MODE: z.enum(["off", "mock", "live"]).default("mock"),
+  SHIPROCKET_NONPROD_LIVE_APPROVED: z.enum(["true", "false"]).default("false"),
   // Second, independent switch for anything that creates/cancels a real
   // shipment. Read-only calls (tracking, serviceability) don't need it.
   SHIPROCKET_LIVE_BOOKING_ENABLED: z.enum(["true", "false"]).default("false"),
-  // Pickup requests are a separate opt-in (default off): booking stops at AWB
-  // assignment and an operator requests pickup via the admin API.
+  // Live pickup requests (and the manifest that follows) are a separate
+  // opt-in; mock mode always runs them. Off → booking stops at AWB + label
+  // and an operator requests pickup from the admin panel.
   SHIPROCKET_PICKUP_ENABLED: z.enum(["true", "false"]).default("false"),
   SHIPROCKET_API_URL: z.string().trim().default("https://apiv2.shiprocket.in"),
   // API user (Settings → API → Add New API User) — not the main panel login.
@@ -173,7 +175,18 @@ const EnvSchema = z.object({
   SHIPROCKET_COURIER_ID: z.string().trim().default(""),
   // Public tracking page; {awb} is replaced. Unverified — confirm with Shiprocket.
   SHIPROCKET_TRACKING_URL_TEMPLATE: z.string().default("https://shiprocket.co/tracking/{awb}"),
+  // Mock mode only: where the fake label/manifest PDFs are served from (this
+  // backend's own /api/dev/shiprocket-mock routes).
+  SHIPROCKET_MOCK_ASSET_BASE: z.string().trim().default("http://localhost:4000/api"),
+  // Public tracking page for shipments booked with Delhivery before the
+  // switch — a plain link for historical orders, no API call.
   DELHIVERY_TRACKING_URL_TEMPLATE: z.string().default("https://www.delhivery.com/track/package/{awb}"),
+
+  // How lifecycle WhatsApp messages are delivered:
+  //   live     → sent through Meta (the approved templates)
+  //   simulate → never sent; recorded in whatsapp_notifications as 'simulated'
+  // Default: live in production, simulate everywhere else.
+  WHATSAPP_DELIVERY: z.enum(["live", "simulate"]).optional(),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
@@ -235,8 +248,13 @@ if (parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true" && parsed.data.NODE_ENV 
   process.exit(1);
 }
 
-if (parsed.data.SHIPPING_PROVIDER_DEFAULT === "shiprocket" && parsed.data.SHIPROCKET_MODE === "off") {
-  console.warn("⚠️  SHIPPING_PROVIDER_DEFAULT=shiprocket but SHIPROCKET_MODE=off — new shipments will fail.\n");
+const shiprocketMode = parsed.data.SHIPROCKET_MODE;
+if (isProduction && shiprocketMode === "mock") {
+  console.error("❌ SHIPROCKET_MODE=mock in production — shipment booking is refused. Set SHIPROCKET_MODE=live (and SHIPROCKET_LIVE_BOOKING_ENABLED=true) to ship.\n");
+}
+const shiprocketLiveApprovedHere = isProduction || parsed.data.SHIPROCKET_NONPROD_LIVE_APPROVED === "true";
+if (shiprocketMode === "live" && !shiprocketLiveApprovedHere) {
+  console.warn("⚠️  SHIPROCKET_MODE=live outside production without SHIPROCKET_NONPROD_LIVE_APPROVED=true — every Shiprocket call is refused.\n");
 }
 
 export const env = {
@@ -259,7 +277,13 @@ export const env = {
   customerAuthMode: parsed.data.CUSTOMER_AUTH_MODE,
   sessionSecretOk,
   demoCheckoutAllowed: parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true",
+  /** Live Shiprocket calls may be made at all from this environment. */
+  shiprocketLiveApproved: shiprocketMode === "live" && shiprocketLiveApprovedHere,
   shiprocketLiveBookingAllowed:
-    parsed.data.SHIPROCKET_MODE === "live" && parsed.data.SHIPROCKET_LIVE_BOOKING_ENABLED === "true",
-  shiprocketPickupEnabled: parsed.data.SHIPROCKET_PICKUP_ENABLED === "true",
+    shiprocketMode === "live" && shiprocketLiveApprovedHere && parsed.data.SHIPROCKET_LIVE_BOOKING_ENABLED === "true",
+  /** Mock bookings are never allowed to reach real customers. */
+  shiprocketMockBlocked: isProduction && shiprocketMode === "mock",
+  /** Pickup + manifest run after AWB: always in mock, by opt-in when live. */
+  shiprocketPickupEnabled: shiprocketMode === "mock" || parsed.data.SHIPROCKET_PICKUP_ENABLED === "true",
+  whatsappDelivery: parsed.data.WHATSAPP_DELIVERY ?? (isProduction ? "live" : "simulate"),
 };

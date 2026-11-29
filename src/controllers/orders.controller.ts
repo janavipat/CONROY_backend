@@ -111,11 +111,11 @@ export async function cancelOrder(req: Request, res: Response) {
   /*
    * A manifested order already has a waybill, so the courier is expecting to
    * collect it. Cancel that first: if the order were marked cancelled while
-   * the shipment stayed live, Delhivery would still pick the parcel up and the
+   * the shipment stayed live, the courier would still pick the parcel up and the
    * customer would receive an order they had cancelled.
    *
    * This runs before the order is touched, so a refusal leaves the order
-   * exactly as it was and the customer can retry. Delhivery classifies its own
+   * exactly as it was and the customer can retry. The courier layer classifies its
    * failures — a permanent one (the parcel has already been collected) is a
    * genuine 409, while an unreachable API is a temporary 503 rather than a
    * business rule.
@@ -195,7 +195,7 @@ export async function cancelOrder(req: Request, res: Response) {
   /*
    * A create job queued at checkout outlives the order's state, so one still
    * pending here would manifest the order after it was cancelled. Retiring it
-   * is what keeps the queue, the order and Delhivery telling the same story.
+   * is what keeps the queue, the order and the courier telling the same story.
    */
   await retireCreateJob(id, "Order cancelled by the customer before it shipped.");
 

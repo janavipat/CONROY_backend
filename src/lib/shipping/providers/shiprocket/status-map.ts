@@ -1,16 +1,16 @@
-import type { NormalizedShipmentEvent } from "../../provider.js";
+import type { NormalizedShipmentEvent, TrackingMilestone } from "../../provider.js";
 
 /**
  * Shiprocket shipment status ids (official docs, "Shipment status codes") →
- * this project's fulfillment_status + monotonic rank, on the same scale as the
- * Delhivery map so applyScan treats both couriers identically:
+ * this project's fulfillment_status + monotonic rank, the scale applyScan
+ * uses for every shipment:
  *   1 Manifested · 2 Shipped · 3 Out For Delivery / Attempt Failed / Returning
  *   4 Delivered / Returned / Cancelled · 0 recorded only, never applied
  *
- * Deliberate difference from the Delhivery map: Lost / Damaged / Destroyed /
- * Untraceable are recorded at rank 0 (not auto-"Cancelled"), because telling a
- * customer their order is cancelled when the courier lost it is wrong — those
- * need a person. NOT verified against a live Shiprocket shipment.
+ * Lost / Damaged / Destroyed / Untraceable are recorded at rank 0 (not
+ * auto-"Cancelled"), because telling a customer their order is cancelled when
+ * the courier lost it is wrong — those need a person. NOT verified against a
+ * live Shiprocket shipment.
  */
 const BY_CODE: Record<number, { internalStatus: string; rank: number }> = {
   1: { internalStatus: "Manifested", rank: 1 }, // AWB Assigned
@@ -63,6 +63,29 @@ export function shiprocketTimeToIso(value: string | undefined): string | undefin
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
 }
 
+/**
+ * The customer-facing tracking moment a status code represents. Only codes
+ * that unambiguously mean the step are listed; everything else is tracked
+ * internally without messaging the customer.
+ */
+const MILESTONE: Record<number, TrackingMilestone> = {
+  42: "picked_up", // Picked Up
+  6: "in_transit", // Shipped (received at origin hub)
+  18: "in_transit", // In Transit
+  38: "in_transit", // Reached Destination Hub
+  48: "in_transit", // Reached Warehouse
+  17: "out_for_delivery",
+  7: "delivered",
+  26: "delivered", // Fulfilled
+  21: "delivery_exception", // Undelivered (NDR)
+  36: "delivery_exception",
+  77: "delivery_exception", // Issue related to the recipient
+};
+
+export function milestoneFor(code: number | string | undefined): TrackingMilestone | undefined {
+  return MILESTONE[Number(code)];
+}
+
 export function normalizeShiprocketStatus(params: {
   awb: string;
   code: number | string | undefined;
@@ -88,6 +111,7 @@ export function normalizeShiprocketStatus(params: {
     occurredAt,
     internalStatus: mapped?.internalStatus ?? "Shipped",
     rank: mapped?.rank ?? 0,
+    milestone: mapped ? milestoneFor(code) : undefined,
     payload: params.payload,
   };
 }

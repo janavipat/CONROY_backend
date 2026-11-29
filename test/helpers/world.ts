@@ -12,6 +12,9 @@ import { env } from "../../src/config/env.js";
 export const CUSTOMER = "+919876543210";
 export const OTHER_CUSTOMER = "+919000000001";
 
+/** Test fixture email (example.test is reserved: never deliverable). */
+export const SHIP_EMAIL = "asha.patel@example.test";
+
 export const SHIP_ADDRESS = {
   name: "Asha Patel",
   phone: "+919876543210",
@@ -88,55 +91,14 @@ export class RazorpayStub {
   }
 }
 
-/* ───────────────────────────── Delhivery stub ──────────────────────────── */
-
-export class DelhiveryStub {
-  creates: Record<string, unknown>[] = [];
-  cancels: string[] = [];
-  /** Waybills looked up through the tracking API. */
-  trackCalls: string[] = [];
-  /** Bookings Delhivery "already has" for an order id (ref_ids lookups). */
-  existingByRef = new Map<string, string>();
-  /** Next cancel reply; default success. */
-  cancelReply: { status: number; body: unknown } = { status: 200, body: { status: "Success" } };
-  private n = 0;
-
-  install() {
-    stubHost("delhivery.test", async (req) => {
-      const p = req.url.pathname;
-      if (req.method === "POST" && p === "/api/cmu/create.json") {
-        const form = new URLSearchParams(req.body);
-        const data = JSON.parse(form.get("data") ?? "{}");
-        this.creates.push(data);
-        const waybill = `DLV${String(++this.n).padStart(6, "0")}`;
-        return json({ success: true, packages: [{ waybill, status: "Success", refnum: data.shipments?.[0]?.order }] });
-      }
-      if (req.method === "POST" && p === "/api/p/edit") {
-        this.cancels.push(JSON.parse(req.body).waybill);
-        return json(this.cancelReply.body, this.cancelReply.status);
-      }
-      if (req.method === "GET" && p === "/api/v1/packages/json/") {
-        const waybill = req.url.searchParams.get("waybill");
-        if (waybill) {
-          this.trackCalls.push(waybill);
-          return json({ ShipmentData: [{ Shipment: { AWB: waybill, Status: { Status: "In Transit", StatusType: "IT", StatusDateTime: "2026-10-24T10:00:00Z", StatusLocation: "Ahmedabad Hub" }, Scans: [{ ScanDetail: { Scan: "Manifested", ScanType: "UD", ScanDateTime: "2026-10-23T09:00:00Z", ScannedLocation: "Ahmedabad" } }] } }] });
-        }
-        const ref = req.url.searchParams.get("ref_ids");
-        const awb = ref ? this.existingByRef.get(ref) : undefined;
-        return json({ ShipmentData: awb ? [{ Shipment: { AWB: awb, ReferenceNo: ref, Status: { Status: "Manifested" } } }] : [] });
-      }
-      return json({ error: "unhandled" }, 404);
-    });
-  }
-}
-
 /* ─────────────────────────────── The world ─────────────────────────────── */
 
 export interface World {
   db: FakeSupabase;
   razorpay: RazorpayStub;
-  delhivery: DelhiveryStub;
   shiprocket: ReturnType<typeof getShiprocketMock>;
+  /** Order payloads sent to the Shiprocket mock (POST /orders/create/adhoc), in order. */
+  srCreates(): Record<string, any>[];
   token(phone?: string): string;
   seedOrder(o?: Record<string, unknown>, items?: Record<string, unknown>[]): Record<string, unknown>;
 }
@@ -148,27 +110,29 @@ export function newWorld(): World {
   resetNet();
 
   db.seed("products", [
-    { handle: "linen-ivory", title: "Men's Ivory Linen", fit: "Straight fit", price: 1999, currency: "INR", sizes: ["30", "32", "34"], stock: 10, weight_g: 450, length_cm: 30, width_cm: 25, height_cm: 3, sku: null, is_shippable: true },
-    { handle: "twill-navy", title: "Men's Navy Blue Cotton Twill", fit: "Straight fit", price: 1699, currency: "INR", sizes: ["30", "32"], stock: 10, weight_g: null, length_cm: null, width_cm: null, height_cm: null, sku: "TW-NAVY", is_shippable: true },
+    { handle: "linen-ivory", title: "Men's Ivory Linen", fit: "Straight fit", price: 1999, currency: "INR", sizes: ["30", "32", "34"], stock: 10, weight_g: 450, sku: null, is_shippable: true },
+    { handle: "twill-navy", title: "Men's Navy Blue Cotton Twill", fit: "Straight fit", price: 1699, currency: "INR", sizes: ["30", "32"], stock: 10, weight_g: 520, sku: "TW-NAVY", is_shippable: true },
   ]);
+
+  // The fixture customer's CONROY account. Checkout email is optional; the
+  // account's email is what a shipment falls back to (createShipment.ts).
+  db.seed("users", [{ phone: CUSTOMER, email: SHIP_EMAIL, full_name: SHIP_ADDRESS.name }]);
 
   const razorpay = new RazorpayStub();
   razorpay.install();
-  const delhivery = new DelhiveryStub();
-  delhivery.install();
   const shiprocket = getShiprocketMock();
   shiprocket.reset();
 
   return {
     db,
     razorpay,
-    delhivery,
     shiprocket,
+    srCreates: () => shiprocket.calls.filter((c) => c.path === "/v1/external/orders/create/adhoc").map((c) => c.body as Record<string, any>),
     token: (phone = CUSTOMER) => issueCustomerSession(phone),
     seedOrder(o = {}, items) {
       const [order] = db.seed("orders", [
         {
-          email: "",
+          email: SHIP_EMAIL,
           full_name: SHIP_ADDRESS.name,
           phone: CUSTOMER,
           subtotal: 1999,

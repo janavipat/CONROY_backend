@@ -152,6 +152,12 @@ Bare 10-digit numbers are normalised to E.164 using `OTP_DEFAULT_COUNTRY_CODE` (
 > swap the delivery layer for **Twilio Verify** (`channel: "call"`) and mint the Supabase
 > session after verification.
 
+## 📦 Shipping
+
+Orders ship through **Shiprocket** (mock mode by default — no network). Flow,
+safety switches, package rules, tracking, WhatsApp and go-live checklist:
+[`docs/SHIPPING.md`](docs/SHIPPING.md).
+
 ## 🔐 Security notes
 
 - The **service-role key bypasses RLS** — keep it only in the backend `.env`, never in the

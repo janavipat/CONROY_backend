@@ -70,7 +70,7 @@ dupPay.rows.length === 0 && dupOrd.rows.length === 0 ? ok("pre-check queries run
 
 // 4. The new migrations — twice each (repeatability).
 for (const run of [1, 2]) {
-  for (const f of ["payments-hardening.sql", "shipping-v2.sql"]) {
+  for (const f of ["payments-hardening.sql", "shipping-v2.sql", "shipping-v3.sql"]) {
     try {
       await db.exec(fs.readFileSync(path.join(REPO, f), "utf8"));
       ok(`migration ${f} (run ${run})`);
@@ -131,6 +131,24 @@ try {
 } catch (e) {
   ok("NOT VALID check DOES block updates of a row with an unexpected status (confirms the pre-check is needed)", e.code);
 }
+
+// 9. shipping-v3.sql: Shiprocket-only defaults, historical rows untouched.
+const legacy = await db.query(`select provider, waybill, manifest_url, pickup_status from public.shipments where waybill = 'DLV000001'`);
+legacy.rows[0]?.provider === "delhivery" && legacy.rows[0]?.manifest_url === null && legacy.rows[0]?.pickup_status === null
+  ? ok("v3: historical Delhivery shipment keeps provider='delhivery', new columns null")
+  : bad("v3: historical shipment", JSON.stringify(legacy.rows));
+await db.query(`insert into public.orders (id, email, subtotal, status) values ('44444444-4444-4444-4444-444444444444', 'a@b.in', 1999, 'paid')`);
+const fresh = await db.query(`insert into public.shipments (order_id, ref_no) values ('44444444-4444-4444-4444-444444444444', 'x') returning provider`);
+fresh.rows[0]?.provider === "shiprocket" ? ok("v3: new shipments default to provider='shiprocket'") : bad("v3: default provider", JSON.stringify(fresh.rows));
+await expectError("v3: pickup_status check", `update public.shipments set pickup_status = 'maybe'`, [], "23514");
+await db.query(`update public.shipments set pickup_status = 'requested', package_length_cm = 30, package_breadth_cm = 25, package_height_cm = 4, shipping_charge = 61, manifest_url = 'm' where order_id = '44444444-4444-4444-4444-444444444444'`)
+  .then(() => ok("v3: new shipment columns writable"), (e) => bad("v3 columns", e.message));
+await db.query(`insert into public.whatsapp_notifications (order_id, event, template, to_phone, status, preview) values ('44444444-4444-4444-4444-444444444444', 'order_in_transit', '(none)', '+919876543210', 'simulated', 'Hi')`)
+  .then(() => ok("v3: simulated tracking notification accepted"), (e) => bad("v3 simulated insert", e.message));
+await expectError("v3: one notification per order+event incl. simulated",
+  `insert into public.whatsapp_notifications (order_id, event, template, to_phone, status) values ('44444444-4444-4444-4444-444444444444', 'order_in_transit', '(none)', '+919876543210', 'simulated')`, [], "23505");
+await expectError("v3: unknown event rejected",
+  `insert into public.whatsapp_notifications (order_id, event, template, to_phone, status) values ('44444444-4444-4444-4444-444444444444', 'bogus_event', 'x', '', 'skipped')`, [], "23514");
 
 for (const [s, n, d] of results) console.log(`${s}  ${n}${d ? "  — " + d : ""}`);
 const failed = results.filter((r) => r[0] === "FAIL").length;

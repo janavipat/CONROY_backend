@@ -1,3 +1,4 @@
+import { env } from "../../../../config/env.js";
 import type { SrRequest, SrResponse, SrTransport } from "./transport.js";
 
 /**
@@ -5,8 +6,17 @@ import type { SrRequest, SrResponse, SrTransport } from "./transport.js";
  * follow the official API documentation samples (apidocs.shiprocket.in).
  * Never touches the network. Used by SHIPROCKET_MODE=mock and the tests.
  *
+ * Simulated AWBs start with "MOCK", and labels/manifests are served by this
+ * backend's own /api/dev/shiprocket-mock routes, so nothing produced here can
+ * be mistaken for a real booking.
+ *
  * Where the docs are silent the behaviour is an ASSUMPTION, marked inline.
  */
+
+/** URL of a simulated label/manifest PDF (served by routes/devMock.ts). */
+export function mockAsset(kind: "label" | "manifest", awb: string): string {
+  return `${env.SHIPROCKET_MOCK_ASSET_BASE.replace(/\/$/, "")}/dev/shiprocket-mock/${kind}/${encodeURIComponent(awb)}.pdf`;
+}
 
 interface MockShipment {
   id: number;
@@ -20,6 +30,7 @@ interface MockShipment {
   activities: { date: string; status: string; activity: string; location: string; "sr-status": string; "sr-status-label": string }[];
   cancelled: boolean;
   pickupRequested: boolean;
+  manifested?: boolean;
 }
 
 interface MockOrder {
@@ -53,6 +64,9 @@ const REQUIRED_ORDER_FIELDS = [
   "payment_method", "sub_total", "length", "breadth", "height", "weight",
 ];
 
+// Courier partners as Shiprocket lists them (the docs' own samples use these
+// names). "Delhivery Surface" here is a courier Shiprocket may assign — not
+// CONROY's retired direct Delhivery integration.
 const COURIERS = [
   { courier_company_id: 43, courier_name: "Delhivery Surface", rate: 74, cod_charges: 30, estimated_delivery_days: "5", etd: "Nov 03, 2026" },
   { courier_company_id: 51, courier_name: "Xpressbees Surface", rate: 61, cod_charges: 27, estimated_delivery_days: "6", etd: "Nov 04, 2026" },
@@ -82,6 +96,10 @@ export function createShiprocketMock(): ShiprocketMock {
     if (method === "POST" && path === "/v1/external/auth/login") return ok({ token: "mock-token" });
 
     if (method === "GET" && path === "/v1/external/courier/serviceability/") {
+      // Docs: "One of either the 'order_id' or 'cod' and 'weight' is required."
+      if (req.query?.weight === undefined || req.query?.cod === undefined) {
+        return ok({ message: "Required field missing", errors: { weight: ["The weight field is required when order id is not present."] }, status_code: 422 }, 422);
+      }
       const pin = String(req.query?.delivery_postcode ?? "");
       if (!/^\d{6}$/.test(pin) || unserviceable.has(pin)) {
         // ASSUMPTION: unserviceable shape — the docs show an empty list / status 404 in body.
@@ -102,6 +120,9 @@ export function createShiprocketMock(): ShiprocketMock {
       const missing = REQUIRED_ORDER_FIELDS.filter((f) => body[f] === undefined || body[f] === "" || body[f] === null);
       const items = (body.order_items as Record<string, unknown>[] | undefined) ?? [];
       if (items.some((i) => !i.sku || !i.name || !i.units || i.selling_price === undefined)) missing.push("order_items.*");
+      // Docs: length/breadth/height "Must be more than 0.5"; weight "more than 0".
+      for (const k of ["length", "breadth", "height"]) if (!(Number(body[k]) > 0.5)) missing.push(k);
+      if (!(Number(body.weight) > 0)) missing.push("weight");
       if (missing.length) return ok({ message: "Required field missing", errors: Object.fromEntries(missing.map((m) => [m, [`The ${m} field is required.`]])), status_code: 422 }, 422);
       const channelOrderId = String(body.order_id);
       if ([...orders.values()].some((o) => o.channelOrderId === channelOrderId)) {
@@ -125,7 +146,8 @@ export function createShiprocketMock(): ShiprocketMock {
       if (s.cancelled) return ok({ message: "Shipment is cancelled.", status_code: 400 }, 400);
       if (s.awb) return ok({ message: "AWB is already assigned.", status_code: 400 }, 400);
       const courier = COURIERS.find((c) => c.courier_company_id === Number(body.courier_id)) ?? COURIERS[1];
-      s.awb = `SR${s.id}${String(courier.courier_company_id).padStart(3, "0")}`;
+      // "MOCK" prefix: a simulated AWB can never be mistaken for a real one.
+      s.awb = `MOCK${s.id}${String(courier.courier_company_id).padStart(3, "0")}`;
       s.courierId = courier.courier_company_id;
       s.courierName = courier.courier_name;
       s.statusCode = 1;
@@ -146,9 +168,48 @@ export function createShiprocketMock(): ShiprocketMock {
     }
 
     if (method === "POST" && path === "/v1/external/courier/generate/label") {
+      if (!Array.isArray(body.shipment_id)) {
+        return ok({ message: "Oops! Invalid Data.", errors: { shipment_id: ["The shipment id must be an array."] }, status_code: 422 }, 422);
+      }
+      const s = shipments.get(Number((body.shipment_id as number[])[0]));
+      if (!s?.awb) return ok({ label_created: 0, label_url: "", not_created: body.shipment_id });
+      return ok({ label_created: 1, label_url: mockAsset("label", s.awb), response: "Label has been created and uploaded successfully!", not_created: [] });
+    }
+
+    if (method === "POST" && path === "/v1/external/manifests/generate") {
       const s = shipments.get(Number((body.shipment_id as number[])?.[0]));
-      if (!s?.awb) return ok({ label_created: 0, label_url: "", not_created: [body.shipment_id] });
-      return ok({ label_created: 1, label_url: `https://mock.shiprocket.local/labels/${s.awb}.pdf`, not_created: [] });
+      if (!s?.awb || !s.pickupRequested) {
+        // ASSUMPTION: error shape when pickup wasn't requested (docs: "AWB must be
+        // assigned and pickup requested on the shipment id to generate manifest").
+        return ok({ message: "AWB must be assigned and pickup requested to generate manifest.", status_code: 400 }, 400);
+      }
+      if (s.manifested) {
+        return ok({ message: "Manifest already generated for some shipment_ids, Please try again after removin them", status_code: 400, already_manifested_shipment_ids: [s.id] }, 400);
+      }
+      s.manifested = true;
+      s.statusCode = 5;
+      s.statusLabel = "MANIFEST GENERATED";
+      return ok({ status: 1, manifest_url: mockAsset("manifest", s.awb) });
+    }
+
+    if (method === "POST" && path === "/v1/external/manifests/print") {
+      const o = orders.get(Number((body.order_ids as number[])?.[0]));
+      const s = o ? shipments.get(o.shipmentId) : undefined;
+      return ok({ manifest_url: s?.manifested && s.awb ? mockAsset("manifest", s.awb) : "" });
+    }
+
+    const showMatch = path.match(/^\/v1\/external\/orders\/show\/(\d+)$/);
+    if (method === "GET" && showMatch) {
+      const o = orders.get(Number(showMatch[1]));
+      if (!o) return ok({ message: "404 Not Found", status_code: 404 }, 404);
+      const s = shipments.get(o.shipmentId)!;
+      return ok({
+        data: {
+          id: o.id, channel_order_id: o.channelOrderId, status: o.status,
+          customer_pincode: o.payload.billing_pincode, payment_method: o.payload.payment_method,
+          shipments: { id: s.id, awb: s.awb, courier: s.courierName, status: s.statusLabel },
+        },
+      });
     }
 
     if (method === "GET" && path === "/v1/external/orders") {

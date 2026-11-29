@@ -48,17 +48,44 @@ test("demo checkout is refused in production", () => {
   assert.equal(r.code, 1);
 });
 
-test("Shiprocket live booking and pickup are off by default", () => {
+test("Shiprocket defaults to mock with live booking off; WhatsApp is simulated outside production", () => {
   const r = probe({ SHIPROCKET_MODE: "live", SHIPROCKET_LIVE_BOOKING_ENABLED: "", SHIPROCKET_PICKUP_ENABLED: "" });
   // Blank values aren't valid enum members; the real default is exercised by
   // leaving them unset, below.
   assert.notEqual(r.code, 0);
   const unset = spawnSync(process.execPath, ["--import", "tsx", "-e", `
-    process.env.NODE_ENV="test"; delete process.env.SHIPROCKET_LIVE_BOOKING_ENABLED; delete process.env.SHIPROCKET_PICKUP_ENABLED; delete process.env.SHIPROCKET_MODE;
+    process.env.NODE_ENV="test";
+    for (const k of ["SHIPROCKET_LIVE_BOOKING_ENABLED","SHIPROCKET_PICKUP_ENABLED","SHIPROCKET_MODE","SHIPROCKET_NONPROD_LIVE_APPROVED","WHATSAPP_DELIVERY"]) delete process.env[k];
     for (const k of ["SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","SUPABASE_ANON_KEY","RAZORPAY_KEY_SECRET","WHATSAPP_ACCESS_TOKEN","MSG91_AUTH_KEY","ADMIN_KEY"]) process.env[k] = "";
     const { env } = await import("./src/config/env.ts");
-    console.log("PROBE " + JSON.stringify({ mode: env.SHIPROCKET_MODE, live: env.shiprocketLiveBookingAllowed, pickup: env.shiprocketPickupEnabled }));
+    console.log("PROBE " + JSON.stringify({ mode: env.SHIPROCKET_MODE, live: env.shiprocketLiveBookingAllowed, approved: env.shiprocketLiveApproved, whatsapp: env.whatsappDelivery }));
   `], { encoding: "utf8" });
   const out = JSON.parse(unset.stdout.split(/\r?\n/).find((l) => l.startsWith("PROBE "))!.slice(6));
-  assert.deepEqual(out, { mode: "off", live: false, pickup: false });
+  assert.deepEqual(out, { mode: "mock", live: false, approved: false, whatsapp: "simulate" });
+});
+
+test("production + SHIPROCKET_MODE=mock → starts, but mock booking is blocked (no fake AWB for a real customer)", () => {
+  const ok = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(ok.out.mockBlocked, true);
+  assert.match(ok.stderr, /SHIPROCKET_MODE=mock in production/);
+});
+
+test("live outside production is refused unless explicitly approved", () => {
+  const refused = probe({ SHIPROCKET_MODE: "live", SHIPROCKET_LIVE_BOOKING_ENABLED: "true" });
+  assert.equal(refused.code, 0, refused.stderr);
+  assert.equal(refused.out.liveApproved, false);
+  assert.equal(refused.out.live, false, "booking can't be enabled without approval");
+  const approved = probe({ SHIPROCKET_MODE: "live", SHIPROCKET_NONPROD_LIVE_APPROVED: "true", SHIPROCKET_LIVE_BOOKING_ENABLED: "true" });
+  assert.equal(approved.out.liveApproved, true);
+  assert.equal(approved.out.live, true);
+});
+
+test("production live needs the booking switch; pickup runs only on opt-in", () => {
+  const r = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPROCKET_MODE: "live", WHATSAPP_DELIVERY: "live" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.out.liveApproved, true);
+  assert.equal(r.out.live, false);
+  assert.equal(r.out.pickup, false);
+  assert.equal(r.out.whatsapp, "live");
 });

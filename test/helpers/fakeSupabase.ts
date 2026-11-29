@@ -21,11 +21,20 @@ const UNIQUE: Record<string, string[][]> = {
   payment_intents: [["razorpay_order_id"]],
   shipment_jobs: [["order_id", "kind"]],
   payment_anomalies: [["kind", "razorpay_payment_id"]],
+  whatsapp_notifications: [["order_id", "event"]],
+};
+
+/** Partial unique indexes: the constraint applies only to rows matching `where`. */
+const UNIQUE_WHERE: Record<string, (r: Row) => boolean> = {
+  // whatsapp_notifications_order_event_uidx … where status in ('sent','simulated')
+  whatsapp_notifications: (r) => r.status === "sent" || r.status === "simulated",
 };
 
 const DEFAULTS: Record<string, () => Row> = {
   orders: () => ({ status: "pending", fulfillment_status: "Pending", refund_status: "None", discount: 0, currency: "INR", created_at: new Date().toISOString(), deleted_at: null }),
-  shipments: () => ({ status: "pending", provider: "delhivery", created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
+  // shipping-v3.sql: new shipments default to Shiprocket.
+  shipments: () => ({ status: "pending", provider: "shiprocket", created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
+  whatsapp_notifications: () => ({ created_at: new Date().toISOString() }),
   shipment_events: () => ({ received_at: new Date().toISOString() }),
   payment_intents: () => ({ status: "created", extra_payment_ids: [], order_id: null, razorpay_payment_id: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
   shipment_jobs: () => ({ state: "queued", attempts: 0, next_run_at: new Date().toISOString(), created_at: new Date().toISOString(), locked_at: null, last_error: null }),
@@ -122,9 +131,11 @@ export class FakeSupabase {
   }
 
   uniqueViolation(table: string, candidate: Row, ignoreId?: unknown): PgError | null {
+    const applies = UNIQUE_WHERE[table] ?? (() => true);
+    if (!applies(candidate)) return null;
     for (const cols of UNIQUE[table] ?? []) {
       if (cols.some((c) => candidate[c] === null || candidate[c] === undefined)) continue;
-      const clash = this.table(table).find((r) => r.id !== ignoreId && cols.every((c) => String(r[c]) === String(candidate[c])));
+      const clash = this.table(table).find((r) => r.id !== ignoreId && applies(r) && cols.every((c) => String(r[c]) === String(candidate[c])));
       if (clash) return { code: "23505", message: `duplicate key value violates unique constraint (${table}: ${cols.join(",")})` };
     }
     return null;

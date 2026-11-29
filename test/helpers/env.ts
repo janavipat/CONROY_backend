@@ -35,14 +35,14 @@ const fakes: Record<string, string> = {
   // Most suites assert the final (enforced) state; auth-modes.test.ts covers soft/off.
   CUSTOMER_AUTH_MODE: "enforce",
   PAYMENTS_ALLOW_DEMO_CHECKOUT: "false",
-  DELHIVERY_API_URL: "https://delhivery.test",
-  DELHIVERY_API_TOKEN: "fake-delhivery-token",
-  DELHIVERY_CLIENT_NAME: "CONROY",
-  DELHIVERY_PICKUP_LOCATION: "CONROY-WH",
-  DELHIVERY_WEBHOOK_TOKEN: "dl-hook-token",
   CRON_SECRET: "cron-test",
-  SHIPPING_PROVIDER_DEFAULT: "delhivery",
-  SHIPPING_FALLBACK_EMAIL: "orders@conroy.test",
+  // TEST FIXTURE ONLY — invented boxes for the tests. CONROY's real packaging
+  // has not been supplied yet and is deliberately not configured anywhere.
+  SHIPPING_PACKAGES: JSON.stringify([
+    { code: "TEST-S", maxUnits: 1, lengthCm: 30, breadthCm: 25, heightCm: 4, boxWeightG: 60 },
+    { code: "TEST-M", maxUnits: 3, lengthCm: 35, breadthCm: 28, heightCm: 10, boxWeightG: 120 },
+  ]),
+  WHATSAPP_DELIVERY: "simulate",
   SHIPROCKET_MODE: "mock",
   SHIPROCKET_LIVE_BOOKING_ENABLED: "false",
   SHIPROCKET_API_URL: "https://shiprocket-api.test",

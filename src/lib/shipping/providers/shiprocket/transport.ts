@@ -145,10 +145,16 @@ export function getShiprocketMock(): ShiprocketMock {
   return mock;
 }
 
+/**
+ * The transport for this environment, or null when Shiprocket must not be
+ * reached at all. Live is returned only where it is approved (production, or
+ * SHIPROCKET_NONPROD_LIVE_APPROVED=true) — Shiprocket has no sandbox, so any
+ * live call touches the real account.
+ */
 export function activeTransport(): SrTransport | null {
   if (override) return override;
   if (env.SHIPROCKET_MODE === "mock") return getShiprocketMock().transport;
-  if (env.SHIPROCKET_MODE === "live") return liveTransport;
+  if (env.SHIPROCKET_MODE === "live" && env.shiprocketLiveApproved) return liveTransport;
   return null;
 }
 

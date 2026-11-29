@@ -2,43 +2,62 @@ import type { ShipAddress } from "../pricing.js";
 
 export type { ShipAddress };
 
-/** Couriers this backend can talk to. Stored as `shipments.provider`. */
-export type ProviderName = "delhivery" | "shiprocket";
+/**
+ * Courier names a shipment row can carry (`shipments.provider`). Shiprocket
+ * is the only active integration; "delhivery" survives only on rows booked
+ * before the switch, which stay readable but are never sent to any API.
+ */
+export type ProviderName = "shiprocket" | "delhivery";
 
 /** Item line for a shipment. */
 export interface ShipmentItem {
   title: string;
   quantity: number;
   /** Courier SKU (Shiprocket requires one per item). */
-  sku?: string;
+  sku: string;
   /** Unit selling price in rupees, GST-inclusive. */
-  unitPrice?: number;
-  hsn?: string;
+  unitPrice: number;
+  /** HSN code, when the order line carries one. Never guessed. */
+  hsn?: string | null;
+}
+
+export interface PackageDimensions {
+  length: number;
+  breadth: number;
+  height: number;
 }
 
 export interface CreateShipmentInput {
-  /** Used as the courier's client reference — the idempotency key. */
+  /** CONROY's order id — the courier's order_id and the idempotency key. */
   orderId: string;
-  /** When the order was placed (ISO) — some couriers want an order date. */
+  /** When the order was placed (ISO). */
   orderDate?: string;
+  /** Delivery address. */
   shipTo: ShipAddress;
-  /** Billing email; couriers like Shiprocket require one. */
+  /**
+   * Billing address, only when the order has one distinct from delivery.
+   * CONROY's checkout collects a single address today, so this is unset and
+   * the delivery address is sent as both (shipping_is_billing).
+   */
+  billTo?: ShipAddress;
+  /** The shopper's email. Required by Shiprocket; never substituted. */
   email?: string;
   paymentMode: "prepaid" | "cod";
-  /** ISO currency of the order. Couriers here are domestic (INR only). */
+  /** ISO currency of the order. Shiprocket domestic orders are INR only. */
   currency?: string;
-  /** Required when paymentMode is "cod". */
-  codAmount?: number;
   items: ShipmentItem[];
-  /** Total order value — couriers use this for insurance/declared value. */
-  declaredValue: number;
-  /** Order sub-total before discount, and the discount (rupees). */
-  subTotal?: number;
-  discount?: number;
-  /** Total shipment weight in grams. */
-  weightG?: number;
-  /** Package dimensions. Delhivery still receives none (unchanged behaviour). */
-  dimensionsCm?: { length: number; width: number; height: number };
+  /** Sum of the item lines (price × quantity), rupees. */
+  itemsTotal: number;
+  /** Order-level discount (offer), rupees. */
+  discount: number;
+  /** Shipping charged to the customer, rupees (CONROY: always 0 today). */
+  shippingCharges: number;
+  /** Amount payable by the customer = itemsTotal − discount + shippingCharges. */
+  payable: number;
+  /** Final packed parcel, grams. */
+  weightG: number;
+  /** Final packed parcel, centimetres. */
+  dimensionsCm: PackageDimensions;
   /**
    * Progress from an earlier, interrupted attempt (multi-step couriers):
    * an attempt resumes instead of creating a second courier order.
@@ -53,24 +72,31 @@ export interface ShippingError {
   httpStatus?: number;
 }
 
-/** How far a booking got. Single-call couriers jump straight to "booked". */
+/** How far a booking got. */
 export type BookingStage = "order_created" | "awb_assigned" | "booked";
 
 export interface CreateShipmentResult {
   ok: boolean;
   refNo: string;
   waybill?: string;
-  /** Raw provider status string, e.g. "Manifested". */
+  /** Raw provider status string, e.g. "AWB Assigned". */
   status?: string;
   raw: unknown;
   error?: ShippingError;
-  /** Courier-side identifiers (multi-step couriers). */
   providerOrderId?: string;
   providerShipmentId?: string;
   courierName?: string;
   courierId?: string;
   trackingUrl?: string;
   labelUrl?: string;
+  manifestUrl?: string;
+  /** Freight quoted by the courier for this parcel, rupees. */
+  shippingCharge?: number;
+  /** Weight the courier will bill on (kg), as reported at AWB assignment. */
+  appliedWeightKg?: number;
+  pickupStatus?: "not_requested" | "requested" | "failed";
+  pickupScheduledFor?: string;
+  pickupToken?: string;
   /** Present on success, and on failure when partial progress must be kept. */
   stage?: BookingStage;
 }
@@ -84,20 +110,10 @@ export interface ShipmentRef {
   externalRef?: string;
 }
 
-export interface CancelShipmentInput extends ShipmentRef {
-  waybill: string;
-}
-
-export interface CancelShipmentResult {
-  ok: boolean;
-  raw: unknown;
-  error?: ShippingError;
-}
-
 /**
  * The outcome callers act on. Replaces matching on courier error wording.
  *  cancelled         — the courier confirmed it
- *  cancel_requested  — accepted, completes asynchronously (Shiprocket AWB cancel)
+ *  cancel_requested  — accepted, completes asynchronously (AWB cancel)
  *  not_found         — courier has no such booking: nothing to collect
  *  in_transit        — already collected; cannot be stopped
  *  failed            — unresolved; the caller must not assume it's stopped
@@ -117,10 +133,10 @@ export interface TrackShipmentInput {
 /** A single courier scan, normalized to this project's internal status model. */
 export interface NormalizedShipmentEvent {
   waybill: string;
-  /** Raw courier status string, e.g. "Dispatched", "In Transit". */
+  /** Raw courier status string, e.g. "IN TRANSIT". */
   status: string;
   statusType?: string;
-  /** Courier's own status code, when it has one (Shiprocket's numeric ids). */
+  /** Courier's own status code (Shiprocket's numeric ids). */
   statusCode?: string;
   location?: string;
   remark?: string;
@@ -131,8 +147,13 @@ export interface NormalizedShipmentEvent {
   /** Monotonic rank — see status-map.ts. Never apply an event with a lower
    *  rank than the order's current one; events can arrive out of order. */
   rank: number;
+  /** The tracking moment the customer may be told about, if any. */
+  milestone?: TrackingMilestone;
   payload: unknown;
 }
+
+/** Customer-facing tracking moments (see orderNotifications.ts). */
+export type TrackingMilestone = "picked_up" | "in_transit" | "out_for_delivery" | "delivered" | "delivery_exception";
 
 export interface TrackingResult {
   ok: boolean;
@@ -141,14 +162,18 @@ export interface TrackingResult {
   error?: ShippingError;
 }
 
-export interface LabelInput {
-  waybill: string;
+export interface DocumentResult {
+  ok: boolean;
+  url?: string;
+  raw?: unknown;
+  error?: ShippingError;
 }
 
-export interface LabelResult {
+export interface PickupResult {
   ok: boolean;
-  labelUrl?: string;
-  raw?: unknown;
+  scheduledFor?: string;
+  token?: string;
+  raw: unknown;
   error?: ShippingError;
 }
 
@@ -165,9 +190,9 @@ export interface CourierOption {
 export interface ServiceabilityQuery {
   deliveryPincode: string;
   cod: boolean;
-  weightG?: number;
+  weightG: number;
   declaredValue?: number;
-  dimensionsCm?: { length: number; width: number; height: number };
+  dimensionsCm?: PackageDimensions;
 }
 
 export interface ServiceabilityResult {
@@ -175,7 +200,6 @@ export interface ServiceabilityResult {
   serviceable: boolean;
   codAvailable: boolean;
   prepaidAvailable: boolean;
-  /** Aggregators (Shiprocket) list every courier that can deliver. */
   couriers?: CourierOption[];
   recommendedCourierId?: string;
   raw: unknown;
@@ -183,19 +207,22 @@ export interface ServiceabilityResult {
 }
 
 /**
- * A courier integration. Business logic (services/shipping/*) depends on this
- * interface, never on a provider's own request/response shapes, and always
- * reaches a provider through lib/shipping/registry.ts.
+ * The courier integration. Business logic (services/shipping/*) depends on
+ * this interface, never on the courier's own request/response shapes, and
+ * always reaches it through lib/shipping/registry.ts.
  */
 export interface ShippingProvider {
   readonly name: ProviderName;
   createShipment(input: CreateShipmentInput): Promise<CreateShipmentResult>;
-  /** Raw cancel (kept for Delhivery compatibility). */
-  cancelShipment(input: CancelShipmentInput): Promise<CancelShipmentResult>;
   /** Cancel with an outcome callers can act on. */
   cancelBooking(ref: ShipmentRef & { booked: boolean }): Promise<StructuredCancelResult>;
   trackShipment(input: TrackShipmentInput): Promise<TrackingResult>;
-  generateLabel(input: LabelInput): Promise<LabelResult>;
+  /** (Re)generates the shipping label for a booking that has an AWB. */
+  generateLabel(ref: ShipmentRef): Promise<DocumentResult>;
+  /** Generates the pickup manifest (after pickup has been requested). */
+  generateManifest(ref: ShipmentRef): Promise<DocumentResult>;
+  /** Requests courier pickup for a booking that has an AWB. */
+  requestPickup(ref: ShipmentRef): Promise<PickupResult>;
   checkServiceability(query: ServiceabilityQuery): Promise<ServiceabilityResult>;
   /**
    * Looks up a booking the courier already has for our order id — used before
@@ -203,11 +230,6 @@ export interface ShippingProvider {
    * none exists or the courier can't answer.
    */
   findExisting(externalRef: string): Promise<CreateShipmentResult | null>;
-  /**
-   * Requests courier pickup for an already-booked shipment (couriers that
-   * separate AWB assignment from pickup). Absent for single-call couriers.
-   */
-  requestPickup?(ref: ShipmentRef): Promise<{ ok: boolean; scheduledFor?: string; raw: unknown; error?: ShippingError }>;
   /** Public tracking page for an AWB, if the courier has one. */
   trackingUrl(waybill: string): string | undefined;
   /** Normalizes one raw webhook/poll event into this project's status model. */

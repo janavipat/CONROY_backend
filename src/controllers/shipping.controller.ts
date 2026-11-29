@@ -2,24 +2,29 @@ import type { Request, Response } from "express";
 import { z } from "zod";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
-import { createShipmentForOrder } from "../services/shipping/createShipment.js";
+import { createShipmentForOrder, SHIPMENT_OPTIONAL_COLUMNS } from "../services/shipping/createShipment.js";
 import { runMaintenancePass } from "../services/cron.js";
-import { defaultProviderName, getProvider, providerForShipment } from "../lib/shipping/registry.js";
+import { activeProvider, providerForShipment, providerLabel } from "../lib/shipping/registry.js";
 import { buildPackage } from "../lib/shipping/package.js";
 import { writeWithOptionalColumns } from "../lib/dbCompat.js";
 
-const createShipmentBody = z.object({ provider: z.enum(["delhivery", "shiprocket"]).optional() }).default({});
+const createShipmentBody = z
+  .object({
+    // Operator confirmation for an order with a pre-switch Delhivery attempt
+    // (see CreateShipmentOptions in createShipment.ts).
+    confirmNoDelhiveryBooking: z.boolean().optional(),
+  })
+  .default({});
 
 /**
- * POST /api/admin/orders/:orderId/shipment — books a shipment for one order.
- * Optional body { provider } picks the courier for an order that has never
- * reached one (pilot use); otherwise the configured default applies. An
- * existing booking always stays with its own courier.
+ * POST /api/admin/orders/:orderId/shipment — books the order with Shiprocket
+ * (the only courier). Idempotent: an order that already has an AWB is
+ * reported, never booked twice.
  */
 export async function createShipmentAction(req: Request, res: Response) {
   const { orderId } = req.params;
-  const { provider } = createShipmentBody.parse(req.body ?? {});
-  const result = await createShipmentForOrder(orderId, { provider });
+  const body = createShipmentBody.parse(req.body ?? {});
+  const result = await createShipmentForOrder(orderId, body);
   res.status(result.ok ? 200 : 422).json({
     ok: result.ok,
     message: result.message,
@@ -35,33 +40,45 @@ export async function getShipmentForOrder(req: Request, res: Response) {
   res.json({ ok: true, data: data ?? null });
 }
 
+async function shipmentRow(orderId: string): Promise<Record<string, unknown>> {
+  const { data, error } = await supabaseAdmin.from("shipments").select("*").eq("order_id", orderId).maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!data?.waybill) throw new ApiError(404, "This order has no booked shipment.");
+  return data as Record<string, unknown>;
+}
+
+function refOf(row: Record<string, unknown>) {
+  return {
+    waybill: row.waybill as string,
+    providerOrderId: (row.provider_order_id as string) ?? undefined,
+    providerShipmentId: (row.provider_shipment_id as string) ?? undefined,
+  };
+}
+
+async function patchShipment(id: string, patch: Record<string, unknown>) {
+  await writeWithOptionalColumns({ ...patch, updated_at: new Date().toISOString() }, SHIPMENT_OPTIONAL_COLUMNS, (r) =>
+    supabaseAdmin.from("shipments").update(r).eq("id", id),
+  );
+}
+
 /**
  * GET /api/admin/orders/:orderId/shipment/track — the courier's own view of a
- * shipment, read from whichever courier holds it. Read-only.
+ * shipment. Read-only. Historical Delhivery shipments return their stored
+ * record with a note: the Delhivery API is no longer called.
  */
 export async function trackShipmentForOrder(req: Request, res: Response) {
-  const { orderId } = req.params;
-
-  const { data, error } = await supabaseAdmin
-    .from("shipments")
-    .select("*")
-    .eq("order_id", orderId)
-    .maybeSingle();
-  if (error) throw new ApiError(500, error.message);
-
-  const waybill = (data?.waybill as string | undefined) ?? undefined;
-  if (!waybill) throw new ApiError(404, "No shipment for this order.");
-
-  const provider = providerForShipment(data);
+  const row = await shipmentRow(req.params.orderId);
+  const waybill = row.waybill as string;
+  const provider = providerForShipment(row);
   const tracked = await provider.trackShipment({ waybill });
   res.json({
     ok: tracked.ok,
     data: {
       waybill,
       provider: provider.name,
-      courierName: data?.courier_name ?? null,
-      trackingUrl: data?.tracking_url ?? provider.trackingUrl(waybill) ?? null,
-      localStatus: data?.status ?? null,
+      courierName: row.courier_name ?? null,
+      trackingUrl: row.tracking_url ?? provider.trackingUrl(waybill) ?? null,
+      localStatus: row.status ?? null,
       courierStatus: tracked.events.at(-1)?.status ?? null,
       events: tracked.events,
       error: tracked.error?.message ?? null,
@@ -70,58 +87,87 @@ export async function trackShipmentForOrder(req: Request, res: Response) {
 }
 
 /**
- * POST /api/admin/orders/:orderId/shipment/pickup — asks the courier holding
- * the shipment to schedule pickup (Shiprocket separates this from AWB
- * assignment; automatic pickup is off unless SHIPROCKET_PICKUP_ENABLED).
- * Subject to the same live-booking switches as booking itself.
+ * POST /api/admin/orders/:orderId/shipment/pickup — requests courier pickup,
+ * then generates the manifest (the documented order). Subject to the same
+ * live-booking switches as booking itself.
  */
 export async function requestPickupAction(req: Request, res: Response) {
-  const { orderId } = req.params;
-  const { data: row, error } = await supabaseAdmin.from("shipments").select("*").eq("order_id", orderId).maybeSingle();
-  if (error) throw new ApiError(500, error.message);
-  if (!row?.waybill) throw new ApiError(404, "This order has no booked shipment.");
+  const row = await shipmentRow(req.params.orderId);
   const provider = providerForShipment(row);
-  if (!provider.requestPickup) throw new ApiError(400, `${provider.name} schedules pickup at booking; nothing to request.`);
-  const result = await provider.requestPickup({
-    waybill: row.waybill as string,
-    providerOrderId: (row.provider_order_id as string) ?? undefined,
-    providerShipmentId: (row.provider_shipment_id as string) ?? undefined,
-  });
-  if (result.ok) {
-    await writeWithOptionalColumns(
-      { stage: "booked", status: "Pickup Booked", pickup_scheduled_at: result.scheduledFor ?? null, last_error: null, updated_at: new Date().toISOString() },
-      ["stage", "pickup_scheduled_at", "last_error"],
-      (r) => supabaseAdmin.from("shipments").update(r).eq("id", row.id as string),
-    );
+  const result = await provider.requestPickup(refOf(row));
+  if (!result.ok) {
+    await patchShipment(row.id as string, { pickup_status: "failed", last_error: result.error?.message?.slice(0, 1000) ?? null });
+    res.status(422).json({ ok: false, message: result.error?.message ?? "Pickup could not be requested.", data: null });
+    return;
   }
-  res.status(result.ok ? 200 : 422).json({ ok: result.ok, message: result.ok ? "Pickup requested." : result.error?.message, data: { scheduledFor: result.scheduledFor ?? null } });
+  const manifest = await provider.generateManifest(refOf(row));
+  await patchShipment(row.id as string, {
+    stage: "booked",
+    status: "Pickup Booked",
+    pickup_status: "requested",
+    pickup_scheduled_at: result.scheduledFor ?? null,
+    pickup_token: result.token ?? null,
+    ...(manifest.ok ? { manifest_url: manifest.url } : {}),
+    last_error: null,
+  });
+  res.json({
+    ok: true,
+    message: manifest.ok ? "Pickup requested and manifest generated." : `Pickup requested. Manifest not generated yet: ${manifest.error?.message ?? ""}`,
+    data: { scheduledFor: result.scheduledFor ?? null, manifestUrl: manifest.ok ? manifest.url : null },
+  });
+}
+
+/** POST /api/admin/orders/:orderId/shipment/label — (re)generates the shipping label. */
+export async function regenerateLabelAction(req: Request, res: Response) {
+  const row = await shipmentRow(req.params.orderId);
+  const provider = providerForShipment(row);
+  const label = await provider.generateLabel(refOf(row));
+  if (!label.ok) {
+    res.status(422).json({ ok: false, message: label.error?.message ?? `${providerLabel(provider.name)} could not generate the label.`, data: null });
+    return;
+  }
+  await patchShipment(row.id as string, { label_url: label.url });
+  res.json({ ok: true, message: "Label generated.", data: { labelUrl: label.url } });
+}
+
+/** POST /api/admin/orders/:orderId/shipment/manifest — the pickup manifest (after pickup). */
+export async function generateManifestAction(req: Request, res: Response) {
+  const row = await shipmentRow(req.params.orderId);
+  const provider = providerForShipment(row);
+  const manifest = await provider.generateManifest(refOf(row));
+  if (!manifest.ok) {
+    res.status(422).json({ ok: false, message: manifest.error?.message ?? "The manifest could not be generated.", data: null });
+    return;
+  }
+  await patchShipment(row.id as string, { manifest_url: manifest.url });
+  res.json({ ok: true, message: "Manifest generated.", data: { manifestUrl: manifest.url } });
 }
 
 const serviceabilityQuery = z.object({
   pincode: z.string().regex(/^\d{6}$/, "Enter a 6-digit pincode"),
   cod: z.enum(["true", "false", "1", "0"]).optional(),
-  weightG: z.coerce.number().int().positive().optional(),
+  // A parcel weight is required: courier quotes depend on it, and no default
+  // weight is ever assumed.
+  weightG: z.coerce.number().int().positive(),
   value: z.coerce.number().nonnegative().optional(),
-  provider: z.enum(["delhivery", "shiprocket"]).optional(),
 });
 
 /**
- * GET /api/admin/shipping/serviceability?pincode=&cod=&weightG=&provider=
- * Read-only courier check (and, for Shiprocket, the courier options with
- * rates and ETAs). Never creates anything.
+ * GET /api/admin/shipping/serviceability?pincode=&cod=&weightG=&value=
+ * Read-only Shiprocket check: couriers with rates and ETAs. Creates nothing.
+ * Uses the smallest configured box for its dimensions when one exists.
  */
 export async function checkServiceabilityAction(req: Request, res: Response) {
   const q = serviceabilityQuery.parse(req.query);
-  const provider = getProvider(q.provider ?? defaultProviderName());
-  const pkg = buildPackage([{ quantity: 1, weightG: q.weightG }]);
-  const result = await provider.checkServiceability({
+  const packed = buildPackage([{ title: "parcel", quantity: 1, weightG: q.weightG }]);
+  const result = await activeProvider().checkServiceability({
     deliveryPincode: q.pincode,
     cod: q.cod === "true" || q.cod === "1",
-    weightG: pkg.weightG,
+    weightG: q.weightG,
     declaredValue: q.value,
-    dimensionsCm: pkg.dimensionsCm,
+    dimensionsCm: packed.ok ? packed.pkg.dimensionsCm : undefined,
   });
-  res.json({ ok: result.ok, provider: provider.name, data: { ...result, raw: undefined } });
+  res.json({ ok: result.ok, provider: "shiprocket", data: { ...result, raw: undefined } });
 }
 
 /**

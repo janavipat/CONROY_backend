@@ -99,12 +99,15 @@ export async function stopShipmentsForOrder(orderId: string): Promise<StopShipme
     }
 
     const provider = providerForShipment(shipment);
-    // A Delhivery row it never acknowledged was never really booked; any row
-    // with a courier order id or AWB from a multi-step courier was.
-    const booked =
-      provider.name === "delhivery"
-        ? (shipment.create_response as { success?: boolean } | null)?.success === true
-        : Boolean(waybill || providerOrderId);
+    if (provider.name === "delhivery") {
+      // Booked with Delhivery before the switch: its API is no longer called,
+      // so the booking can't be confirmed stopped from here.
+      return blocked(
+        409,
+        `This order's shipment (AWB ${waybill ?? "unknown"}) was booked with Delhivery before the switch to Shiprocket. Cancel it in the Delhivery panel first.`,
+      );
+    }
+    const booked = Boolean(waybill || providerOrderId);
 
     const result = await provider.cancelBooking({
       waybill,

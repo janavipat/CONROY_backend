@@ -22,7 +22,7 @@ interface ShipmentJobRow {
  * mid-attempt (confirmed happening in practice 2026-08-09: an immediate-fire
  * attempt left a job at state='running' forever, since only 'queued' jobs
  * get reclaimed by anything). Comfortably above the 8s immediate-fire
- * timeout and any plausible single Delhivery call.
+ * timeout and any plausible single courier call.
  */
 const STALE_RUNNING_MINUTES = 10;
 
@@ -97,7 +97,7 @@ async function failJob(
 /**
  * Resets jobs abandoned mid-attempt so the pass that reclaims them can also
  * run them. Backoff exists to space out attempts that actually happened; a
- * killed attempt never reached Delhivery, so there is nothing to back off
+ * killed attempt never reached the courier, so there is nothing to back off
  * from. Queueing these ~2 minutes out instead meant they were skipped by the
  * very pass that reclaimed them and had to wait for the next one — which on a
  * once-a-day cron is a whole day per attempt, so an order could sit unshipped
@@ -141,7 +141,7 @@ async function processJob(jobId: string): Promise<void> {
 
 /**
  * Best-effort immediate attempt, fired right after enqueueing — the caller
- * does NOT await this (checkout must never wait on Delhivery: observed live
+ * does NOT await this (checkout must never wait on the courier: observed live
  * 2026-08-09 taking ~2 minutes end-to-end for one real order, so any bounded
  * timeout short enough to keep checkout responsive would just make it wait
  * for nothing). If the process gets frozen or killed mid-attempt, the job is

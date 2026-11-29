@@ -41,7 +41,7 @@ test("current frontend: online payment without contact at payment start — veri
   assert.equal(v.status, 201);
   const [o] = w.db.rows("orders");
   assert.equal(o.ship_pincode, SHIP_ADDRESS.pincode);
-  assert.equal(w.delhivery.creates.length, 1, "shippable immediately");
+  assert.equal(w.srCreates().length, 1, "shippable immediately");
 });
 
 test("new frontend in soft mode: a signed session wins over the phone in the request", async () => {

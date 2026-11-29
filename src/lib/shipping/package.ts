@@ -1,18 +1,26 @@
 import { env } from "../../config/env.js";
 
 /**
- * Package and SKU rules shared by every courier.
+ * Package and SKU rules for shipments.
  *
  * Kept free of database and network access so the rules can be unit-tested
  * and reasoned about on their own.
+ *
+ * No value here is ever guessed. The parcel's weight comes from each
+ * product's own weight (products.weight_g) plus the configured weight of the
+ * box it is packed in, and its dimensions are the configured outer size of
+ * that box (SHIPPING_PACKAGES). Anything missing stops the booking with an
+ * error that names exactly what is missing — a courier is never sent an
+ * invented weight or size.
  */
 
 /**
- * The SKU a courier sees for one order line. Couriers such as Shiprocket
- * require one per item; CONROY's products often have none, so a stable
- * fallback is derived from what identifies the physical item: the product
- * handle plus the size. Snapshotted onto order_items at checkout, so a later
- * catalogue edit can't change what an existing order ships as.
+ * The SKU a courier sees for one order line. Shiprocket requires one per
+ * item; CONROY's products often have none, so a stable SKU is derived from
+ * what identifies the physical item: the product handle plus the size.
+ * Snapshotted onto order_items at checkout, so a later catalogue edit can't
+ * change what an existing order ships as. This is an identifier, not a
+ * product fact — it is never shown to the customer as anything else.
  */
 export function deriveSku(productSku: string | null | undefined, handle: string, size: string): string {
   const own = productSku?.trim();
@@ -23,85 +31,136 @@ export function deriveSku(productSku: string | null | undefined, handle: string,
 
 export interface PackageDimensionsCm {
   length: number;
-  width: number;
+  breadth: number;
   height: number;
 }
 
+/** One packed parcel CONROY ships in (configured, never inferred). */
+export interface PackagingOption {
+  code: string;
+  /** Largest number of garments (units) this box holds. */
+  maxUnits: number;
+  lengthCm: number;
+  breadthCm: number;
+  heightCm: number;
+  /** Weight of the empty box plus packing material, in grams. */
+  boxWeightG: number;
+}
+
 export interface ShipmentPackage {
+  /** Total parcel weight in grams: products + box. */
   weightG: number;
+  /** Product weight alone, grams. */
+  productWeightG: number;
   dimensionsCm: PackageDimensionsCm;
-  /** True when at least one unit used the fallback weight. */
-  usedFallbackWeight: boolean;
-  /** True when the default box was used instead of product dimensions. */
-  usedDefaultBox: boolean;
+  /** Which configured box was used. */
+  boxCode: string;
+  units: number;
 }
 
 export interface PackageLine {
+  title: string;
   quantity: number;
   weightG?: number | null;
-  lengthCm?: number | null;
-  widthCm?: number | null;
-  heightCm?: number | null;
 }
 
-/** Parses "LxWxH" (cm). Invalid → null. */
-export function parseDimensions(spec: string): PackageDimensionsCm | null {
-  const m = spec.trim().match(/^(\d+(?:\.\d+)?)\s*[x×*]\s*(\d+(?:\.\d+)?)\s*[x×*]\s*(\d+(?:\.\d+)?)$/i);
-  if (!m) return null;
-  const [length, width, height] = m.slice(1).map(Number);
-  if (![length, width, height].every((n) => Number.isFinite(n) && n > 0)) return null;
-  return { length, width, height };
+export type PackageResult = { ok: true; pkg: ShipmentPackage } | { ok: false; errors: string[] };
+
+/** Shiprocket: every side "must be more than 0.5" cm; weight "more than 0" kg. */
+const MIN_SIDE_CM = 0.5;
+
+/**
+ * Parses SHIPPING_PACKAGES. Returns the valid boxes plus a description of
+ * every invalid entry, so a misconfiguration is reported instead of skipped.
+ */
+export function parsePackagingConfig(raw: string = env.SHIPPING_PACKAGES): { boxes: PackagingOption[]; errors: string[] } {
+  if (!raw.trim()) return { boxes: [], errors: [] };
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { boxes: [], errors: ["SHIPPING_PACKAGES is not valid JSON."] };
+  }
+  if (!Array.isArray(value)) return { boxes: [], errors: ["SHIPPING_PACKAGES must be a JSON array of boxes."] };
+
+  const boxes: PackagingOption[] = [];
+  const errors: string[] = [];
+  value.forEach((entry, i) => {
+    const e = entry as Record<string, unknown>;
+    const label = typeof e?.code === "string" && e.code ? `box "${e.code}"` : `box #${i + 1}`;
+    const num = (k: string) => (typeof e?.[k] === "number" ? (e[k] as number) : NaN);
+    const problems: string[] = [];
+    if (typeof e?.code !== "string" || !e.code.trim()) problems.push("code");
+    if (!Number.isInteger(num("maxUnits")) || num("maxUnits") < 1) problems.push("maxUnits (whole number ≥ 1)");
+    for (const k of ["lengthCm", "breadthCm", "heightCm"]) if (!(num(k) > MIN_SIDE_CM)) problems.push(`${k} (> ${MIN_SIDE_CM})`);
+    if (!(num("boxWeightG") >= 0)) problems.push("boxWeightG (≥ 0)");
+    if (problems.length) {
+      errors.push(`SHIPPING_PACKAGES ${label}: invalid or missing ${problems.join(", ")}.`);
+      return;
+    }
+    boxes.push({
+      code: String(e.code).trim(),
+      maxUnits: num("maxUnits"),
+      lengthCm: num("lengthCm"),
+      breadthCm: num("breadthCm"),
+      heightCm: num("heightCm"),
+      boxWeightG: num("boxWeightG"),
+    });
+  });
+  return { boxes, errors };
 }
-
-const HARD_DEFAULT_BOX: PackageDimensionsCm = { length: 32, width: 26, height: 6 };
-
-/** The configured default box (SHIPPING_DEFAULT_PACKAGE_CM), validated. */
-export function defaultBox(): PackageDimensionsCm {
-  return parseDimensions(env.SHIPPING_DEFAULT_PACKAGE_CM) ?? HARD_DEFAULT_BOX;
-}
-
-/** Couriers reject anything at or below 0.5 cm per side (Shiprocket docs). */
-const MIN_SIDE_CM = 1;
 
 /**
  * One parcel for the whole order.
  *
- * Weight: the sum of each unit's weight, using the configured fallback for
- * units without one (the existing Delhivery behaviour, 650 g by default).
+ * Weight: the sum of every unit's own product weight, plus the chosen box.
+ * Dimensions: the chosen box's outer size — the final packed parcel.
+ * Box: the smallest configured box (by capacity) that holds every unit.
  *
- * Dimensions: if every line has all three dimensions, the parcel is as long
- * and wide as the largest item and as tall as the units stacked; otherwise
- * the default box. Folded garments stack, so this is a reasonable model for
- * the catalogue; anything unusual should get real dimensions on the product.
+ * Returns every problem at once — missing product weights, no packaging
+ * configured, no box big enough — so an operator can fix them in one go.
  */
-export function buildPackage(lines: PackageLine[]): ShipmentPackage {
-  let weightG = 0;
-  let usedFallbackWeight = false;
-  for (const line of lines) {
-    const w = line.weightG && line.weightG > 0 ? line.weightG : undefined;
-    if (!w) usedFallbackWeight = true;
-    weightG += (w ?? env.SHIPPING_FALLBACK_ITEM_WEIGHT_G) * line.quantity;
+export function buildPackage(lines: PackageLine[], config: { boxes: PackagingOption[]; errors: string[] } = parsePackagingConfig()): PackageResult {
+  const errors: string[] = [...config.errors];
+
+  if (!lines.length) errors.push("The order has no items to pack.");
+  const badQty = lines.filter((l) => !Number.isInteger(l.quantity) || l.quantity < 1);
+  if (badQty.length) errors.push(`Invalid quantity for: ${badQty.map((l) => l.title).join(", ")}.`);
+
+  const unweighed = lines.filter((l) => !(typeof l.weightG === "number" && l.weightG > 0));
+  if (unweighed.length) {
+    errors.push(`Product weight (products.weight_g) is not set for: ${[...new Set(unweighed.map((l) => l.title))].join(", ")}.`);
   }
 
-  const allDimensioned =
-    lines.length > 0 &&
-    lines.every((l) => [l.lengthCm, l.widthCm, l.heightCm].every((d) => typeof d === "number" && d > 0));
-
-  let dimensionsCm: PackageDimensionsCm;
-  if (allDimensioned) {
-    dimensionsCm = {
-      length: Math.max(...lines.map((l) => l.lengthCm as number)),
-      width: Math.max(...lines.map((l) => l.widthCm as number)),
-      height: lines.reduce((h, l) => h + (l.heightCm as number) * l.quantity, 0),
-    };
+  const units = lines.reduce((n, l) => n + (Number.isInteger(l.quantity) && l.quantity > 0 ? l.quantity : 0), 0);
+  let box: PackagingOption | undefined;
+  if (!config.boxes.length) {
+    if (!config.errors.length) errors.push("No packaging is configured (SHIPPING_PACKAGES) — the parcel's dimensions and box weight are unknown.");
   } else {
-    dimensionsCm = defaultBox();
+    box = [...config.boxes].sort((a, b) => a.maxUnits - b.maxUnits).find((b) => b.maxUnits >= units);
+    if (!box) {
+      const largest = Math.max(...config.boxes.map((b) => b.maxUnits));
+      errors.push(`No configured box holds ${units} units (largest holds ${largest}) — pack and book this order manually.`);
+    }
   }
-  dimensionsCm = {
-    length: Math.max(MIN_SIDE_CM, Math.round(dimensionsCm.length * 10) / 10),
-    width: Math.max(MIN_SIDE_CM, Math.round(dimensionsCm.width * 10) / 10),
-    height: Math.max(MIN_SIDE_CM, Math.round(dimensionsCm.height * 10) / 10),
-  };
 
-  return { weightG: Math.max(1, Math.round(weightG)), dimensionsCm, usedFallbackWeight, usedDefaultBox: !allDimensioned };
+  if (errors.length || !box) return { ok: false, errors };
+
+  const productWeightG = lines.reduce((g, l) => g + (l.weightG as number) * l.quantity, 0);
+  const weightG = Math.round(productWeightG + box.boxWeightG);
+  return {
+    ok: true,
+    pkg: {
+      weightG,
+      productWeightG: Math.round(productWeightG),
+      dimensionsCm: { length: box.lengthCm, breadth: box.breadthCm, height: box.heightCm },
+      boxCode: box.code,
+      units,
+    },
+  };
+}
+
+/** Grams → Shiprocket's kilograms (3 decimals, never 0). */
+export function gramsToKg(weightG: number): number {
+  return Math.max(0.001, Math.round(weightG) / 1000);
 }

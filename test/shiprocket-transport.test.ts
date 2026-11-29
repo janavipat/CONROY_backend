@@ -133,7 +133,7 @@ test("malformed (non-JSON) reply to a booking is retryable, and the retry adopts
   const order = w.seedOrder();
   const orderId = order.id as string;
 
-  const first = await createShipmentForOrder(orderId, { provider: "shiprocket" });
+  const first = await createShipmentForOrder(orderId);
   assert.equal(first.ok, false);
   assert.equal(first.classification, "transient");
 
