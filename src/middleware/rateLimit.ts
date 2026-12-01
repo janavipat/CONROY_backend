@@ -36,16 +36,32 @@ async function allow(key: string, windowSeconds: number, max: number): Promise<b
 }
 
 /**
- * The caller's identity for limiting purposes.
- *
- * Prefers the phone in the body, so one number cannot get more OTPs by
- * switching networks; falls back to IP. Both are coarse, which is the point —
- * this is a brake on abuse, not authentication.
+ * The phone in the body, normalised to its last 10 digits — "98765 43210",
+ * "+919876543210" and "09876543210" are one number and share one budget
+ * (they used to get three).
  */
-function callerKey(req: Request): string {
-  const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
-  if (phone) return `phone:${phone}`;
-  return `ip:${req.ip ?? "unknown"}`;
+export function normalisedPhoneKey(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length < 6) return null;
+  return `phone:${digits.slice(-10)}`;
+}
+
+/** An IP may make this many times the per-phone budget (shared networks). */
+const IP_MULTIPLIER = 5;
+
+/**
+ * The budgets a request is counted against: the (normalised) phone, so one
+ * number cannot get more OTPs by switching networks, AND the IP, so one
+ * client cannot get unlimited OTPs by rotating numbers. Coarse on purpose —
+ * a brake on abuse, not authentication.
+ */
+function callerBudgets(req: Request, max: number): { key: string; max: number }[] {
+  const budgets = [{ key: `ip:${req.ip ?? "unknown"}`, max: max * IP_MULTIPLIER }];
+  const phone = normalisedPhoneKey(req.body?.phone);
+  if (phone) budgets.unshift({ key: phone, max });
+  else budgets[0].max = max;
+  return budgets;
 }
 
 export interface SharedLimitOptions {
@@ -64,7 +80,10 @@ export function sharedRateLimit(options: SharedLimitOptions) {
 
   return async function limiter(req: Request, _res: Response, next: NextFunction) {
     try {
-      const ok = await allow(`${bucket}:${callerKey(req)}`, windowSeconds, max);
+      let ok = true;
+      for (const b of callerBudgets(req, max)) {
+        if (!(await allow(`${bucket}:${b.key}`, windowSeconds, b.max))) ok = false;
+      }
       if (!ok) {
         throw new ApiError(429, message ?? "Too many requests. Please wait a moment and try again.");
       }

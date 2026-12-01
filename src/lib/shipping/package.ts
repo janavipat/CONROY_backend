@@ -140,7 +140,10 @@ export function buildPackage(lines: PackageLine[], config: { boxes: PackagingOpt
     box = [...config.boxes].sort((a, b) => a.maxUnits - b.maxUnits).find((b) => b.maxUnits >= units);
     if (!box) {
       const largest = Math.max(...config.boxes.map((b) => b.maxUnits));
-      errors.push(`No configured box holds ${units} units (largest holds ${largest}) — pack and book this order manually.`);
+      errors.push(
+        `No configured box holds ${units} units (largest holds ${largest}). Shiprocket bookings here are one parcel per order — ` +
+          "split shipments aren't supported, so pack and book this order manually.",
+      );
     }
   }
 

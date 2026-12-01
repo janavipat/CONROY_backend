@@ -70,7 +70,7 @@ dupPay.rows.length === 0 && dupOrd.rows.length === 0 ? ok("pre-check queries run
 
 // 4. The new migrations — twice each (repeatability).
 for (const run of [1, 2]) {
-  for (const f of ["payments-hardening.sql", "shipping-v2.sql", "shipping-v3.sql"]) {
+  for (const f of ["payments-hardening.sql", "shipping-v2.sql", "shipping-v3.sql", "shipping-v4.sql"]) {
     try {
       await db.exec(fs.readFileSync(path.join(REPO, f), "utf8"));
       ok(`migration ${f} (run ${run})`);
@@ -149,6 +149,24 @@ await expectError("v3: one notification per order+event incl. simulated",
   `insert into public.whatsapp_notifications (order_id, event, template, to_phone, status) values ('44444444-4444-4444-4444-444444444444', 'order_in_transit', '(none)', '+919876543210', 'simulated')`, [], "23505");
 await expectError("v3: unknown event rejected",
   `insert into public.whatsapp_notifications (order_id, event, template, to_phone, status) values ('44444444-4444-4444-4444-444444444444', 'bogus_event', 'x', '', 'skipped')`, [], "23514");
+
+// 10. shipping-v4.sql: order-created timestamp + checkout idempotency key.
+await db.query(`update public.shipments set stage = 'order_created', provider_order_id = 'SR1', provider_order_created_at = now() where order_id = '44444444-4444-4444-4444-444444444444'`)
+  .then(() => ok("v4: provider_order_created_at writable"), (e) => bad("v4 created_at", e.message));
+const legacyV4 = await db.query(`select provider_order_created_at from public.shipments where waybill = 'DLV000001'`);
+legacyV4.rows[0]?.provider_order_created_at === null ? ok("v4: historical shipment untouched (created_at null)") : bad("v4 legacy", JSON.stringify(legacyV4.rows));
+await db.query(`insert into public.orders (email, subtotal, status, checkout_key) values ('a@b.in', 1999, 'cod_pending', 'ck-1')`)
+  .then(() => ok("v4: order with checkout_key"), (e) => bad("v4 checkout_key", e.message));
+await expectError("v4: duplicate checkout_key rejected", `insert into public.orders (email, subtotal, status, checkout_key) values ('a@b.in', 1999, 'cod_pending', 'ck-1')`, [], "23505");
+await db.query(`insert into public.orders (email, subtotal, status) values ('a@b.in', 1, 'cod_pending'), ('a@b.in', 2, 'cod_pending')`)
+  .then(() => ok("v4: many orders without a checkout_key still allowed"), (e) => bad("v4 null keys", e.message));
+
+const evDefault = await db.query(`select column_default from information_schema.columns where table_name = 'shipment_events' and column_name = 'provider'`);
+/shiprocket/.test(evDefault.rows[0]?.column_default ?? "") ? ok("v4: shipment_events.provider defaults to shiprocket") : bad("v4 events default", JSON.stringify(evDefault.rows));
+// cancel-order.sql re-run after shipping.sql must keep the courier statuses.
+await db.exec(fs.readFileSync(path.join(REPO, "cancel-order.sql"), "utf8").replace(/create extension if not exists "?pgcrypto"?;/gi, ""));
+await db.query(`update public.orders set fulfillment_status = 'Manifested' where id = '44444444-4444-4444-4444-444444444444'`)
+  .then(() => ok("cancel-order.sql re-run keeps 'Manifested' allowed"), (e) => bad("cancel-order re-run", e.message));
 
 for (const [s, n, d] of results) console.log(`${s}  ${n}${d ? "  — " + d : ""}`);
 const failed = results.filter((r) => r[0] === "FAIL").length;

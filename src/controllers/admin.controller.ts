@@ -465,7 +465,9 @@ function mapAdminOrder(
     shipmentJobState: (job?.state as string) || null,
     shipmentJobAttempts: (job?.attempts as number) ?? 0,
     shipmentError: (job?.last_error as string) || (shipment?.last_error as string) || null,
-    shipmentSynced: Boolean(shipment?.waybill),
+    // Synced = the order exists at the courier: an AWB, or (CONROY's
+    // order-only flow) a Shiprocket order record awaiting courier assignment.
+    shipmentSynced: Boolean(shipment?.waybill) || Boolean(shipment?.provider_order_id && shipment?.stage === "order_created"),
     shipment: shipmentView(shipment),
     /** Set while the order sits in Deleted Orders; null once restored. */
     deletedAt: (o.deleted_at as string) || null,

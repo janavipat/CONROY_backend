@@ -23,8 +23,6 @@ const fakes: Record<string, string> = {
   OTP_DEFAULT_COUNTRY_CODE: "+91",
   PORT: "4000",
   SMTP_PORT: "587",
-  MSG91_OTP_LENGTH: "6",
-  MSG91_OTP_EXPIRY_MIN: "10",
   FIREBASE_MAIL_COLLECTION: "mail",
   WHATSAPP_TEMPLATE_LANG: "en_US",
   WHATSAPP_OTP_BUTTON: "true",

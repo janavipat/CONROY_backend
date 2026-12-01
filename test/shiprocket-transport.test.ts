@@ -1,4 +1,4 @@
-import "./helpers/env.js";
+import "./helpers/env-live-booking.js";
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { stubHost, json, outbound, resetNet } from "./helpers/net.js";

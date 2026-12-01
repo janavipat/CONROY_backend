@@ -16,7 +16,7 @@ type PgError = { code: string; message: string };
 
 const UNIQUE: Record<string, string[][]> = {
   shipments: [["order_id"], ["waybill"]],
-  orders: [["razorpay_payment_id"], ["razorpay_order_id"]],
+  orders: [["razorpay_payment_id"], ["razorpay_order_id"], ["checkout_key"]],
   shipment_events: [["waybill", "status", "occurred_at"]],
   payment_intents: [["razorpay_order_id"]],
   shipment_jobs: [["order_id", "kind"]],

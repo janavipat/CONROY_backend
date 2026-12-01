@@ -72,11 +72,6 @@ const EnvSchema = z.object({
   TWILIO_FROM: z.string().default(""),
   TWILIO_MESSAGING_SERVICE_SID: z.string().default(""),
 
-  // MSG91 (legacy OTP SMS provider — unused, kept for reference).
-  MSG91_AUTH_KEY: z.string().default(""),
-  MSG91_TEMPLATE_ID: z.string().default(""),
-  MSG91_OTP_LENGTH: z.coerce.number().default(6),
-  MSG91_OTP_EXPIRY_MIN: z.coerce.number().default(10),
 
   // Razorpay (online payments). Both keys are needed for live checkout; unset →
   // the storefront falls back to free demo checkout. KEY_SECRET is SECRET —
@@ -160,6 +155,10 @@ const EnvSchema = z.object({
   // opt-in; mock mode always runs them. Off → booking stops at AWB + label
   // and an operator requests pickup from the admin panel.
   SHIPROCKET_PICKUP_ENABLED: z.enum(["true", "false"]).default("false"),
+  // Order records only: with booking OFF, this lets the live provider create
+  // the Shiprocket order (POST /orders/create/adhoc) and stop there — no AWB,
+  // label, pickup or manifest. Used for a controlled first live order.
+  SHIPROCKET_LIVE_ORDER_CREATE_ENABLED: z.enum(["true", "false"]).default("false"),
   SHIPROCKET_API_URL: z.string().trim().default("https://apiv2.shiprocket.in"),
   // API user (Settings → API → Add New API User) — not the main panel login.
   SHIPROCKET_API_EMAIL: z.string().trim().default(""),
@@ -281,6 +280,11 @@ export const env = {
   shiprocketLiveApproved: shiprocketMode === "live" && shiprocketLiveApprovedHere,
   shiprocketLiveBookingAllowed:
     shiprocketMode === "live" && shiprocketLiveApprovedHere && parsed.data.SHIPROCKET_LIVE_BOOKING_ENABLED === "true",
+  /** The Shiprocket order record may be created (full booking implies it). */
+  shiprocketLiveOrderCreateAllowed:
+    shiprocketMode === "live" &&
+    shiprocketLiveApprovedHere &&
+    (parsed.data.SHIPROCKET_LIVE_BOOKING_ENABLED === "true" || parsed.data.SHIPROCKET_LIVE_ORDER_CREATE_ENABLED === "true"),
   /** Mock bookings are never allowed to reach real customers. */
   shiprocketMockBlocked: isProduction && shiprocketMode === "mock",
   /** Pickup + manifest run after AWB: always in mock, by opt-in when live. */

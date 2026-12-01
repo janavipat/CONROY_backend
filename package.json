@@ -21,7 +21,8 @@
     "typecheck:test": "tsc -p tsconfig.test.json",
     "e2e:local": "tsx scripts/local-e2e.ts",
     "check:migrations": "node scripts/check-migrations.mjs",
-    "sandbox:local": "tsx scripts/local-sandbox.ts"
+    "sandbox:local": "tsx scripts/local-sandbox.ts",
+    "shiprocket:verify-auth": "tsx scripts/verify-shiprocket-auth.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.4",

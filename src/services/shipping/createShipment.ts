@@ -5,6 +5,7 @@ import { activeProvider, isProviderName } from "../../lib/shipping/registry.js";
 import { buildPackage, deriveSku, type ShipmentPackage } from "../../lib/shipping/package.js";
 import { isMissingColumnError, writeWithOptionalColumns } from "../../lib/dbCompat.js";
 import { notifyOrderEvent } from "../../lib/orderNotifications.js";
+import { orderOnlyMode } from "../../lib/shipping/providers/shiprocket/index.js";
 
 const REQUIRED_ADDRESS_FIELDS = ["ship_name", "ship_phone", "ship_line1", "ship_city", "ship_state", "ship_pincode"] as const;
 
@@ -21,6 +22,8 @@ export const SHIPMENT_OPTIONAL_COLUMNS = [
   "cancelled_at",
   "last_error",
   "pickup_scheduled_at",
+  // shipping-v4.sql
+  "provider_order_created_at",
   // shipping-v3.sql
   "manifest_url",
   "package_length_cm",
@@ -50,6 +53,10 @@ export interface CreateShipmentOutcome {
   ok: boolean;
   message: string;
   alreadyShipped?: boolean;
+  /** The Shiprocket order already existed for this CONROY order (order-only mode). */
+  alreadyCreated?: boolean;
+  /** Shiprocket's order id, once the Shiprocket order exists. */
+  providerOrderId?: string;
   waybill?: string;
   provider?: ProviderName;
   /** Set only when !ok — tells the job worker whether to retry or go dead. */
@@ -58,6 +65,7 @@ export interface CreateShipmentOutcome {
 
 interface ShipmentRow {
   id: string;
+  order_id?: string | null;
   provider?: string | null;
   waybill?: string | null;
   status?: string | null;
@@ -185,6 +193,17 @@ export async function createShipmentForOrder(orderId: string, opts: CreateShipme
       provider: isProviderName(existing.provider) ? existing.provider : "delhivery",
     };
   }
+  // Order-only mode: the Shiprocket order already exists — never a second one.
+  // (With booking enabled the row is resumed instead: AWB from this order.)
+  if (existing?.provider === "shiprocket" && existing.provider_order_id && existing.stage === "order_created" && orderOnlyMode()) {
+    return {
+      ok: true,
+      message: `Shiprocket order ${existing.provider_order_id} already exists for this order.`,
+      alreadyCreated: true,
+      providerOrderId: existing.provider_order_id as string,
+      provider: "shiprocket",
+    };
+  }
 
   // A row from the Delhivery era (provider unset = written before the column
   // was read, i.e. Delhivery). It has no AWB, but a Delhivery create that
@@ -265,6 +284,11 @@ async function bookClaimed(order: Record<string, unknown>, row: ShipmentRow, pro
   if (previousAttempt && row.provider === "shiprocket") {
     const prior = await provider.findExisting(orderId).catch(() => null);
     if (prior?.waybill) return finalizeBooking(order, row, provider, prior, "Recovered an existing Shiprocket booking");
+    // An earlier attempt created the Shiprocket order but never recorded it
+    // (lost reply, timeout, killed process): adopt it — never create another.
+    if (prior?.providerOrderId && orderOnlyMode()) {
+      return finalizeOrderCreated(order, row, provider, { ...prior, stage: "order_created" }, "Recovered the existing Shiprocket order");
+    }
     if (prior?.providerOrderId) resume = { providerOrderId: prior.providerOrderId, providerShipmentId: prior.providerShipmentId };
   }
 
@@ -356,7 +380,77 @@ async function bookClaimed(order: Record<string, unknown>, row: ShipmentRow, pro
     return { ok: false, provider: "shiprocket", classification: result.error?.classification ?? "transient", message };
   }
 
+  // Order-only mode: the Shiprocket order exists, no AWB by design.
+  if (!result.waybill && result.stage === "order_created") {
+    return finalizeOrderCreated(order, row, provider, result, "Shiprocket order created", pkg);
+  }
   return finalizeBooking(order, row, provider, result, "Shipment created", pkg);
+}
+
+/**
+ * Records a Shiprocket ORDER (order-only mode: no AWB, courier, label or
+ * pickup — those are a separate, later step). Only called once Shiprocket has
+ * returned the order and shipment ids. Guards against a cancellation that
+ * landed meanwhile, like finalizeBooking.
+ */
+async function finalizeOrderCreated(
+  order: Record<string, unknown>,
+  row: ShipmentRow,
+  provider: ShippingProvider,
+  result: CreateShipmentResult,
+  verb: string,
+  pkg?: ShipmentPackage,
+): Promise<CreateShipmentOutcome> {
+  const orderId = order.id as string;
+  if (!result.providerOrderId) {
+    // Defensive: never mark a shipment created without Shiprocket's id.
+    await updateShipment(row.id, { status: "failed", stage: "failed", booking_started_at: null, last_error: "Shiprocket did not return an order id." });
+    return { ok: false, classification: "transient", provider: "shiprocket", message: "Shiprocket did not return an order id." };
+  }
+  await updateShipment(row.id, {
+    provider: "shiprocket",
+    status: "Shiprocket Order Created",
+    stage: "order_created",
+    ...(pkg ? packageColumns(pkg) : {}),
+    create_response: result.raw,
+    provider_order_id: result.providerOrderId,
+    provider_shipment_id: result.providerShipmentId ?? null,
+    provider_order_created_at: new Date().toISOString(),
+    ...(result.shippingCharge !== undefined ? { shipping_charge: result.shippingCharge } : {}),
+    booking_started_at: null,
+    last_error: null,
+  });
+
+  // Was the order cancelled while the Shiprocket order was being created?
+  const { data: now } = await supabaseAdmin.from("orders").select("status, fulfillment_status, deleted_at").eq("id", orderId).maybeSingle();
+  const { data: s } = await supabaseAdmin.from("shipments").select("cancel_requested_at").eq("id", row.id).maybeSingle();
+  if (now?.status === "cancelled" || now?.fulfillment_status === "Cancelled" || now?.deleted_at || s?.cancel_requested_at) {
+    const cancel = await provider.cancelBooking({
+      providerOrderId: result.providerOrderId,
+      providerShipmentId: result.providerShipmentId,
+      externalRef: orderId,
+      booked: false,
+    } as Parameters<ShippingProvider["cancelBooking"]>[0]);
+    if (cancel.outcome === "cancelled" || cancel.outcome === "cancel_requested" || cancel.outcome === "not_found") {
+      await updateShipment(row.id, { status: "Cancelled", stage: "cancelled", cancelled_at: new Date().toISOString() });
+      return { ok: false, classification: "permanent", provider: "shiprocket", message: `The order was cancelled while it was being sent; Shiprocket order ${result.providerOrderId} was cancelled.` };
+    }
+    console.error(`RECONCILE REQUIRED: order ${orderId} was cancelled but Shiprocket order ${result.providerOrderId} could not be cancelled (${cancel.outcome}: ${cancel.message ?? ""}).`);
+    await updateShipment(row.id, { stage: "cancel_failed" });
+    return {
+      ok: false,
+      classification: "permanent",
+      provider: "shiprocket",
+      message: `The order was cancelled after Shiprocket order ${result.providerOrderId} was created — cancel it in the Shiprocket panel.`,
+    };
+  }
+
+  return {
+    ok: true,
+    provider: "shiprocket",
+    providerOrderId: result.providerOrderId,
+    message: `${verb} — Shiprocket order ${result.providerOrderId} (NEW; no courier assigned yet).`,
+  };
 }
 
 /**

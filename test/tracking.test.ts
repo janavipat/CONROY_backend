@@ -216,7 +216,7 @@ test("WhatsApp: every moment simulated once, to the right customer, with order, 
 test("order confirmation is simulated at checkout", async () => {
   const res = await api(server.url, "POST", "/orders", {
     token: w.token(),
-    body: { paymentMethod: "cod", items: [{ productHandle: "linen-ivory", size: "32", quantity: 1 }], shipAddress: { name: "Asha Patel", phone: "+919876543210", line1: "12 Test Street", city: "Ahmedabad", state: "Gujarat", pincode: "380009" } },
+    body: { paymentMethod: "cod", email: "asha.patel@example.test", items: [{ productHandle: "linen-ivory", size: "32", quantity: 1 }], shipAddress: { name: "Asha Patel", phone: "+919876543210", line1: "12 Test Street", city: "Ahmedabad", state: "Gujarat", pincode: "380009" } },
   });
   assert.equal(res.status, 201, JSON.stringify(res.body));
   await settle();

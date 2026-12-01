@@ -1,6 +1,6 @@
 import type { CreateShipmentInput, CreateShipmentResult, ShippingProvider } from "../../provider.js";
 import { env } from "../../../../config/env.js";
-import { bookingBlockedReason, PERMANENT, TRANSIENT, trackingUrl } from "./common.js";
+import { orderCreateBlockedReason, orderOnlyMode, PERMANENT, TRANSIENT, trackingUrl } from "./common.js";
 import { buildShiprocketOrder } from "./payload.js";
 import { assignAwb, checkServiceability, chooseCourier, requestPickup } from "./courier.js";
 import { cancelBooking, createOrder, findExisting } from "./orders.js";
@@ -10,7 +10,7 @@ import { parseShiprocketWebhook, trackShipment } from "./tracking.js";
 export { buildShiprocketOrder, shiprocketPhone } from "./payload.js";
 export { chooseCourier } from "./courier.js";
 export { confirmShiprocketStatus, parseShiprocketWebhook } from "./tracking.js";
-export { bookingBlockedReason } from "./common.js";
+export { bookingBlockedReason, orderOnlyMode } from "./common.js";
 export { getOrder } from "./orders.js";
 
 /**
@@ -41,7 +41,7 @@ async function createShipment(input: CreateShipmentInput): Promise<CreateShipmen
     ok: false, refNo: input.orderId, raw: extra.raw ?? null, error, ...extra,
   });
 
-  const blocked = bookingBlockedReason();
+  const blocked = orderCreateBlockedReason();
   if (blocked) return fail(PERMANENT(blocked, "BOOKING_DISABLED"));
 
   // 1. The payload, validated before any call — also on a resumed attempt, so
@@ -75,6 +75,22 @@ async function createShipment(input: CreateShipmentInput): Promise<CreateShipmen
     providerShipmentId = created.providerShipmentId;
   }
   const progress = { providerOrderId, providerShipmentId, stage: "order_created" as const };
+
+  // Order-only mode (booking off, order creation on) — CONROY's production
+  // setting: the Shiprocket order record is the goal, and it now exists. That
+  // is a SUCCESS, not a failure; nothing after it runs: no AWB, courier,
+  // label, pickup or manifest (each is refused further down the stack too).
+  // A retry finds this order (findExisting / resume) and stops here again.
+  if (orderOnlyMode()) {
+    return {
+      ok: true,
+      refNo: input.orderId,
+      ...progress,
+      status: "Shiprocket Order Created",
+      shippingCharge: courier.rate,
+      raw: { order_only: true, provider_order_id: providerOrderId, provider_shipment_id: providerShipmentId },
+    };
+  }
 
   // 4. AWB with the chosen courier.
   const awb = await assignAwb(providerShipmentId!, courier.courierId);

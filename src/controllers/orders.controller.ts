@@ -3,13 +3,11 @@ import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { cancelOrderSchema, CANCELLABLE_STATUSES } from "../validators/schemas.js";
 import { createOrderSchema } from "../validators/schemas.js";
-import { resolveCart, persistOrder } from "../lib/pricing.js";
-import { computeDiscount } from "../lib/offers.js";
+import { placeCodOrder } from "../services/orders/checkout.js";
 import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
-import { env } from "../config/env.js";
 import { ownsRecord } from "../middleware/customerAuth.js";
 
 /**
@@ -26,30 +24,12 @@ import { ownsRecord } from "../middleware/customerAuth.js";
  */
 export async function createOrder(req: Request, res: Response) {
   const input = createOrderSchema.parse(req.body);
-  if (input.paymentMethod !== "cod" && !env.demoCheckoutAllowed) {
-    throw new ApiError(400, "Online orders must be paid through checkout. Please try again or choose Cash on Delivery.");
-  }
-
-  const cart = await resolveCart(input.items);
-  // Re-apply the active offer server-side (never trust a client-sent discount).
-  const offer = await computeDiscount(cart.lineItems, cart.subtotal, input.code);
-
-  const order = await persistOrder({
-    email: input.email,
-    fullName: input.fullName,
-    phone: input.phone,
-    shippingAddress: input.shippingAddress,
-    shipAddress: input.shipAddress,
-    // COD orders await collection on delivery; online orders are paid.
-    status: input.paymentMethod === "cod" ? "cod_pending" : "paid",
-    cart,
-    discount: offer.discount,
-    offerCode: offer.code,
-  });
-
-  res.status(201).json({
+  const key = req.get("Idempotency-Key") ?? undefined;
+  const { order, replayed } = await placeCodOrder(input, key);
+  // 201 for a new order; 200 when this repeated an earlier submit (same order).
+  res.status(replayed ? 200 : 201).json({
     ok: true,
-    message: "Order placed successfully.",
+    message: replayed ? "This order was already placed." : "Order placed successfully.",
     data: order,
   });
 }

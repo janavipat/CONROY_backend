@@ -56,7 +56,7 @@ test("Shiprocket defaults to mock with live booking off; WhatsApp is simulated o
   const unset = spawnSync(process.execPath, ["--import", "tsx", "-e", `
     process.env.NODE_ENV="test";
     for (const k of ["SHIPROCKET_LIVE_BOOKING_ENABLED","SHIPROCKET_PICKUP_ENABLED","SHIPROCKET_MODE","SHIPROCKET_NONPROD_LIVE_APPROVED","WHATSAPP_DELIVERY"]) delete process.env[k];
-    for (const k of ["SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","SUPABASE_ANON_KEY","RAZORPAY_KEY_SECRET","WHATSAPP_ACCESS_TOKEN","MSG91_AUTH_KEY","ADMIN_KEY"]) process.env[k] = "";
+    for (const k of ["SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","SUPABASE_ANON_KEY","RAZORPAY_KEY_SECRET","WHATSAPP_ACCESS_TOKEN","ADMIN_KEY"]) process.env[k] = "";
     const { env } = await import("./src/config/env.ts");
     console.log("PROBE " + JSON.stringify({ mode: env.SHIPROCKET_MODE, live: env.shiprocketLiveBookingAllowed, approved: env.shiprocketLiveApproved, whatsapp: env.whatsappDelivery }));
   `], { encoding: "utf8" });

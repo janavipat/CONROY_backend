@@ -2,7 +2,7 @@ import { supabaseAdmin } from "./supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { enqueueCreateShipmentJob, fireShipmentJobNow } from "../services/shipping/jobs.js";
 import { notifyOrderEvent } from "./orderNotifications.js";
-import { writeWithOptionalColumns } from "./dbCompat.js";
+import { writeWithOptionalColumns, isMissingColumnError } from "./dbCompat.js";
 import { deriveSku } from "./shipping/package.js";
 
 /**
@@ -136,6 +136,8 @@ export async function persistOrder(params: {
   cart: ResolvedCart;
   discount?: number;
   offerCode?: string | null;
+  /** The storefront's Idempotency-Key for this checkout attempt (shipping-v4.sql). */
+  checkoutKey?: string | null;
   payment?: {
     provider: string;
     razorpay_order_id?: string;
@@ -153,9 +155,10 @@ export async function persistOrder(params: {
 }) {
   const { cart } = params;
 
-  const { data: order, error: oErr } = await supabaseAdmin
+  const insertOrder = (withKey: boolean) => supabaseAdmin
     .from("orders")
     .insert({
+      ...(withKey && params.checkoutKey ? { checkout_key: params.checkoutKey } : {}),
       /*
        * orders.email is NOT NULL, so an absent address is stored as an empty
        * string rather than a placeholder — nothing downstream treats it as an
@@ -184,7 +187,14 @@ export async function persistOrder(params: {
     })
     .select()
     .single();
+  let { data: order, error: oErr } = await insertOrder(true);
+  // checkout_key needs shipping-v4.sql; before it runs, place the order without it.
+  if (oErr && params.checkoutKey && isMissingColumnError(oErr)) ({ data: order, error: oErr } = await insertOrder(false));
   if (oErr) {
+    // 23505 on checkout_key: this checkout attempt already placed an order.
+    if (oErr.code === "23505" && /checkout_key/.test(oErr.message ?? "")) {
+      throw new ApiError(409, "This order has already been placed.", { code: "DUPLICATE_CHECKOUT" });
+    }
     // 23505: this payment already produced an order (see confirmRazorpayPayment).
     if (oErr.code === "23505") throw new ApiError(409, "This payment has already been used for an order.", { code: "DUPLICATE_PAYMENT" });
     throw new ApiError(500, oErr.message);

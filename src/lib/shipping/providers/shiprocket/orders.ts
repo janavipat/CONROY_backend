@@ -1,5 +1,5 @@
 import type { CreateShipmentResult, ShipmentRef, ShippingError, StructuredCancelResult } from "../../provider.js";
-import { bookingBlockedReason, call, classifyStatus, describe, isError, PERMANENT, trackingUrl } from "./common.js";
+import { bookingBlockedReason, call, classifyStatus, describe, isError, orderCreateBlockedReason, PERMANENT, trackingUrl } from "./common.js";
 import type { ShiprocketOrderPayload } from "./payload.js";
 
 /** Shiprocket order operations: create, details, lookup, cancel. */
@@ -19,7 +19,7 @@ export interface CreatedOrder {
  * an AWB, book pickup or produce a label — those are separate calls.
  */
 export async function createOrder(payload: ShiprocketOrderPayload): Promise<CreatedOrder> {
-  const blocked = bookingBlockedReason();
+  const blocked = orderCreateBlockedReason();
   if (blocked) return { ok: false, raw: null, error: PERMANENT(blocked, "BOOKING_DISABLED") };
   const res = await call<{ order_id?: number; shipment_id?: number; status_code?: number }>({
     method: "POST",

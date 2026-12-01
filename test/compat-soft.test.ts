@@ -1,7 +1,7 @@
 import "./helpers/env-soft.js";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { newWorld, startServer, api, SHIP_ADDRESS, CUSTOMER, OTHER_CUSTOMER, type World } from "./helpers/world.js";
+import { newWorld, startServer, api, SHIP_ADDRESS, SHIP_EMAIL, CUSTOMER, OTHER_CUSTOMER, type World } from "./helpers/world.js";
 
 /**
  * Staged rollout, step 1: backend deployed with CUSTOMER_AUTH_MODE=soft.
@@ -19,7 +19,7 @@ beforeEach(() => (w = newWorld()));
 const CART = [{ productHandle: "linen-ivory", size: "32", quantity: 1 }];
 
 test("current frontend: COD checkout without a session still works", async () => {
-  const res = await api(server.url, "POST", "/orders", { body: { paymentMethod: "cod", phone: CUSTOMER, items: CART, shipAddress: SHIP_ADDRESS } });
+  const res = await api(server.url, "POST", "/orders", { body: { paymentMethod: "cod", email: SHIP_EMAIL, phone: CUSTOMER, items: CART, shipAddress: SHIP_ADDRESS } });
   assert.equal(res.status, 201);
   assert.equal(w.db.rows("orders")[0].phone, CUSTOMER);
 });

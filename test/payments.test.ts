@@ -1,7 +1,7 @@
 import "./helpers/env.js";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { newWorld, startServer, api, SHIP_ADDRESS, type World } from "./helpers/world.js";
+import { newWorld, startServer, api, SHIP_ADDRESS, SHIP_EMAIL, type World } from "./helpers/world.js";
 import { reconcilePendingPayments } from "../src/services/payments/razorpayPayments.js";
 import { createShipmentForOrder } from "../src/services/shipping/createShipment.js";
 
@@ -40,14 +40,14 @@ test("T1: POST /orders without a payment method is rejected", async () => {
 });
 
 test("T2: POST /orders as 'online' (no payment) is rejected — no paid order, no shipment", async () => {
-  const res = await api(server.url, "POST", "/orders", { token: w.token(), body: { paymentMethod: "online", items: CART, shipAddress: SHIP_ADDRESS } });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(), body: { paymentMethod: "online", email: SHIP_EMAIL, items: CART, shipAddress: SHIP_ADDRESS } });
   assert.equal(res.status, 400);
   assert.equal(w.db.rows("orders").length, 0);
   assert.equal(w.srCreates().length, 0);
 });
 
 test("T3: COD is accepted as cod_pending and ships as COD", async () => {
-  const res = await api(server.url, "POST", "/orders", { token: w.token(), body: { paymentMethod: "cod", items: CART, shipAddress: SHIP_ADDRESS } });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(), body: { paymentMethod: "cod", email: SHIP_EMAIL, items: CART, shipAddress: SHIP_ADDRESS } });
   assert.equal(res.status, 201);
   assert.equal(w.db.rows("orders")[0].status, "cod_pending");
   assert.equal(w.srCreates()[0].payment_method, "COD");

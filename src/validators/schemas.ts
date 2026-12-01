@@ -39,18 +39,28 @@ export const shipAddressSchema = z.object({
  */
 export const optionalEmail = z.string().email("Enter a valid email address").optional().or(z.literal(""));
 
+/**
+ * Checkout's delivery address: as shipAddressSchema, but an Indian 6-digit PIN
+ * code. Shiprocket (CONROY's only courier, domestic) rejects anything else.
+ */
+export const checkoutAddressSchema = shipAddressSchema.extend({
+  pincode: z.string().trim().regex(/^[1-9][0-9]{5}$/, "Enter a valid 6-digit PIN code"),
+});
+
+/**
+ * Required at checkout. Shiprocket will not create an order without a
+ * billing email, so an order without one could never be shipped — it was
+ * accepted, then failed at the courier, out of the customer's sight.
+ */
+export const checkoutEmail = z.string().trim().min(1, "Email is required for delivery updates").email("Enter a valid email address");
+
 export const createOrderSchema = z.object({
-  /*
-   * Optional. Delivery needs a phone and an address, not an email, and the
-   * courier never sees one — so requiring it turned a nice-to-have into a
-   * barrier to placing the order. A value that IS supplied still has to be a
-   * real address; blank is simply blank, never a stand-in address.
-   */
-  email: optionalEmail,
+  email: checkoutEmail,
   fullName: z.string().min(1).max(160).optional(),
   phone: z.string().max(40).optional(),
   shippingAddress: z.string().max(1000).optional(),
-  shipAddress: shipAddressSchema.optional(),
+  // Required: the courier needs the structured fields, not the display string.
+  shipAddress: checkoutAddressSchema,
   // No default: an order that doesn't say how it's paid is refused. "online"
   // is only honoured in demo mode — real online orders come from verified
   // Razorpay payments (POST /payments/razorpay/verify), never from here.
@@ -128,18 +138,21 @@ export const razorpayOrderSchema = z.object({
   items: z.array(orderItemSchema).min(1, "An order needs at least one item"),
   code: z.string().max(40).optional(),
   // Optional contact/delivery details, captured with the payment intent so a
-  // payment confirmed by webhook (browser closed) still has its address.
+  // payment confirmed by webhook (browser closed) still has its address. The
+  // storefront sends them at verify instead, so they stay optional here; a
+  // value that IS sent must still be valid.
   email: optionalEmail,
   fullName: z.string().min(1).max(160).optional(),
   phone: z.string().max(40).optional(),
   shippingAddress: z.string().max(1000).optional(),
-  shipAddress: shipAddressSchema.optional(),
+  shipAddress: checkoutAddressSchema.optional(),
 });
 
 // Razorpay: verify a completed payment and place the order. Includes the same
 // order fields as checkout plus the three values Razorpay Checkout returns.
 export const razorpayVerifySchema = z.object({
-  // Same rule as COD checkout — see createOrderSchema.
+  // Optional here: the order is built from the payment intent, which already
+  // required them (razorpayOrderSchema). A value sent here must still be valid.
   email: optionalEmail,
   fullName: z.string().min(1).max(160).optional(),
   phone: z.string().max(40).optional(),
@@ -246,14 +259,6 @@ export const inventoryUpdateSchema = z.object({
   stock: z.coerce.number().int().nonnegative().optional(),
   sku: z.string().max(80).optional().nullable(),
   status: z.enum(["active", "draft", "archived"]).optional(),
-});
-
-// Legacy — superseded by registerSchema/loginSchema below. Left in place,
-// unused, in case anything still needs the combined shape.
-export const authSchema = z.object({
-  email: z.string().email("A valid email is required"),
-  password: z.string().min(6, "Password must be at least 6 characters"),
-  firstName: z.string().max(120).optional(),
 });
 
 // Email + password auth. Phone is still required at signup — it's the
@@ -384,4 +389,3 @@ export const cancelOrderSchema = z.object({
   phone: z.string().min(6, "A phone number is required").max(20),
 });
 
-export type AuthInput = z.infer<typeof authSchema>;

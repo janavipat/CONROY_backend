@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { env } from "../config/env.js";
 import { ApiError } from "../middleware/errors.js";
+import { safeEqual } from "../lib/safeEqual.js";
 import { runMaintenancePass } from "../services/cron.js";
 
 /**
@@ -11,7 +12,7 @@ import { runMaintenancePass } from "../services/cron.js";
  */
 export async function runShipmentJobs(req: Request, res: Response) {
   const auth = req.headers.authorization;
-  if (!env.CRON_SECRET || auth !== `Bearer ${env.CRON_SECRET}`) {
+  if (!env.CRON_SECRET || !safeEqual(auth, `Bearer ${env.CRON_SECRET}`)) {
     throw new ApiError(401, "Unauthorized.");
   }
   // Shipment jobs first; reconciliation and polling can't block them.

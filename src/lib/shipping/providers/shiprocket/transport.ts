@@ -28,6 +28,12 @@ export class ShiprocketNetworkError extends Error {}
 /** The API user can't log in (wrong/missing credentials, user disabled) — not retryable. */
 export class ShiprocketAuthError extends Error {}
 
+/** A write was refused because live booking is disabled — not retryable. */
+export class ShiprocketWriteBlockedError extends Error {}
+
+/** Creates the Shiprocket order record (no AWB, pickup or label). */
+export const CREATE_ORDER_PATH = "/v1/external/orders/create/adhoc";
+
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Tokens are valid for 10 days (Shiprocket docs); renew a day early. */
 const TOKEN_TTL_MS = 9 * 24 * 3_600_000;
@@ -121,6 +127,16 @@ async function authed(req: SrRequest): Promise<SrResponse> {
  * through findExisting rather than by blindly repeating it.
  */
 const liveTransport: SrTransport = async <T>(req: SrRequest): Promise<SrResponse<T>> => {
+  // Read-only until booking is explicitly enabled: no write ever reaches the
+  // real account by any path — not just the ones bookingBlockedReason guards.
+  // (The login is not affected: it goes through rawFetch directly.)
+  // The one exception: the order record itself, when order-only creation is
+  // enabled (SHIPROCKET_LIVE_ORDER_CREATE_ENABLED) — never the AWB, label,
+  // pickup, manifest or a cancel.
+  const orderRecordOnly = req.method === "POST" && req.path === CREATE_ORDER_PATH && env.shiprocketLiveOrderCreateAllowed;
+  if (req.method !== "GET" && !env.shiprocketLiveBookingAllowed && !orderRecordOnly) {
+    throw new ShiprocketWriteBlockedError(`${req.method} ${req.path} refused: live Shiprocket booking is disabled (read-only).`);
+  }
   const attempts = req.method === "GET" ? GET_RETRIES + 1 : 1;
   for (let i = 1; ; i++) {
     try {

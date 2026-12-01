@@ -13,13 +13,16 @@ alter table public.orders
   add column if not exists cancelled_by       text,
   add column if not exists refund_status      text not null default 'None';
 
--- Allowed lifecycle values: Pending, Confirmed, Processing, Packed, Shipped,
--- Out For Delivery, Delivered, Cancelled.
+-- Allowed lifecycle values — the FULL set (shipping.sql added the courier
+-- states). This list used to omit Manifested, Attempt Failed, Returning and
+-- Returned, so re-running this file after shipping.sql silently broke every
+-- courier status update. Keep it identical to shipping.sql's.
 alter table public.orders drop constraint if exists orders_fulfillment_status_chk;
 alter table public.orders add constraint orders_fulfillment_status_chk
   check (fulfillment_status in (
-    'Pending','Confirmed','Processing','Packed','Shipped',
-    'Out For Delivery','Delivered','Cancelled'
+    'Pending','Confirmed','Processing','Packed',
+    'Manifested','Shipped','Out For Delivery','Delivered',
+    'Attempt Failed','Returning','Returned','Cancelled'
   ));
 
 -- Allowed refund states: None, Initiated, Processing, Completed, Failed.

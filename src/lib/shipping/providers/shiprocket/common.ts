@@ -1,6 +1,6 @@
 import { env } from "../../../../config/env.js";
 import type { ShippingError } from "../../provider.js";
-import { activeTransport, ShiprocketAuthError, ShiprocketNetworkError, type SrRequest, type SrResponse } from "./transport.js";
+import { activeTransport, ShiprocketAuthError, ShiprocketNetworkError, ShiprocketWriteBlockedError, type SrRequest, type SrResponse } from "./transport.js";
 
 /** Helpers shared by every Shiprocket module: the call wrapper, error
  *  classification and the safety gate for anything that writes. */
@@ -26,6 +26,25 @@ export function bookingBlockedReason(): string | null {
   return null;
 }
 
+/**
+ * Why creating the Shiprocket ORDER record must not happen right now, or null
+ * when it may. Looser than bookingBlockedReason in exactly one case: live
+ * mode with SHIPROCKET_LIVE_ORDER_CREATE_ENABLED=true and booking off — the
+ * order record may be created, but nothing after it (AWB, label, pickup,
+ * manifest, cancel) is.
+ */
+export function orderCreateBlockedReason(): string | null {
+  const booking = bookingBlockedReason();
+  if (!booking) return null;
+  if (env.shiprocketLiveOrderCreateAllowed) return null;
+  return booking;
+}
+
+/** True when this run may create the order record but must stop before the AWB. */
+export function orderOnlyMode(): boolean {
+  return orderCreateBlockedReason() === null && bookingBlockedReason() !== null;
+}
+
 export type CallResult<T> = SrResponse<T> | { error: ShippingError };
 
 export async function call<T = Record<string, unknown>>(req: SrRequest): Promise<CallResult<T>> {
@@ -45,6 +64,7 @@ export async function call<T = Record<string, unknown>>(req: SrRequest): Promise
   } catch (err) {
     if (err instanceof ShiprocketNetworkError) return { error: TRANSIENT(`Shiprocket unreachable: ${err.message}`, "NETWORK") };
     if (err instanceof ShiprocketAuthError) return { error: PERMANENT(err.message, "AUTH") };
+    if (err instanceof ShiprocketWriteBlockedError) return { error: PERMANENT(err.message, "BOOKING_DISABLED") };
     return { error: TRANSIENT(err instanceof Error ? err.message : String(err)) };
   }
 }
