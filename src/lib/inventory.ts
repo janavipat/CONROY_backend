@@ -1,5 +1,13 @@
 import { supabaseAdmin } from "./supabase.js";
 import { ApiError } from "../middleware/errors.js";
+import { syncStockAlerts } from "../services/inventory/stockAlerts.js";
+
+/** The products of an order — to re-evaluate their low-stock alerts after a stock change. */
+async function syncAlertsForOrder(orderId: string): Promise<void> {
+  const { data } = await supabaseAdmin.from("order_items").select("product_handle").eq("order_id", orderId);
+  const handles = (data ?? []).map((r) => r.product_handle as string);
+  if (handles.length) await syncStockAlerts(handles);
+}
 
 /**
  * Stock for orders (supabase/inventory-v2.sql).
@@ -70,7 +78,10 @@ export async function reserveOrderStock(orderId: string): Promise<ReserveResult>
     throw new ApiError(500, error.message);
   }
   const r = (data ?? {}) as { ok?: boolean; already?: boolean; shortfall?: StockShortfall[]; error?: string };
-  if (r.ok) return { ok: true, already: r.already };
+  if (r.ok) {
+    if (!r.already) await syncAlertsForOrder(orderId);
+    return { ok: true, already: r.already };
+  }
   return { ok: false, shortfall: r.shortfall ?? [] };
 }
 
@@ -85,7 +96,9 @@ export async function releaseOrderStock(orderId: string): Promise<{ released: bo
     console.error(`Stock release failed for order ${orderId}:`, error.message);
     return { released: false };
   }
-  return { released: Boolean((data as { released?: boolean } | null)?.released) };
+  const released = Boolean((data as { released?: boolean } | null)?.released);
+  if (released) await syncAlertsForOrder(orderId);
+  return { released };
 }
 
 /** Customer-facing text for a shortfall. */

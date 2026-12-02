@@ -17,6 +17,7 @@ type PgError = { code: string; message: string };
 const UNIQUE: Record<string, string[][]> = {
   shipments: [["order_id"], ["waybill"]],
   orders: [["razorpay_payment_id"], ["razorpay_order_id"], ["checkout_key"]],
+  stock_alerts: [["product_handle"]],
   shipment_events: [["waybill", "status", "occurred_at"]],
   payment_intents: [["razorpay_order_id"]],
   shipment_jobs: [["order_id", "kind"]],
@@ -28,6 +29,8 @@ const UNIQUE: Record<string, string[][]> = {
 const UNIQUE_WHERE: Record<string, (r: Row) => boolean> = {
   // whatsapp_notifications_order_event_uidx … where status in ('sent','simulated')
   whatsapp_notifications: (r) => r.status === "sent" || r.status === "simulated",
+  // stock_alerts_one_open_per_product … where resolved_at is null
+  stock_alerts: (r) => r.resolved_at === null || r.resolved_at === undefined,
 };
 
 const DEFAULTS: Record<string, () => Row> = {
@@ -156,6 +159,30 @@ export class FakeSupabase {
 
   get auth() {
     return { getUser: async () => ({ data: { user: null }, error: { message: "not supported" } }) };
+  }
+
+  /** In-memory Supabase Storage: enough for settings and the admin snapshots (blobStore). */
+  files = new Map<string, Buffer>();
+  buckets = new Set<string>();
+  get storage() {
+    const db = this;
+    return {
+      getBucket: async (id: string) => ({ data: db.buckets.has(id) ? { id } : null, error: db.buckets.has(id) ? null : { message: "Bucket not found" } }),
+      createBucket: async (id: string) => {
+        db.buckets.add(id);
+        return { data: { name: id }, error: null };
+      },
+      from: (bucket: string) => ({
+        upload: async (path: string, body: Buffer | string) => {
+          db.files.set(`${bucket}/${path}`, Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
+          return { data: { path }, error: null };
+        },
+        download: async (path: string) => {
+          const buf = db.files.get(`${bucket}/${path}`);
+          return buf ? { data: new Blob([buf]), error: null } : { data: null, error: { message: "Object not found" } };
+        },
+      }),
+    };
   }
 
   checkColumns(table: string, row: Row): PgError | null {

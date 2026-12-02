@@ -4,6 +4,7 @@ import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { uploadProductImage } from "../lib/storage.js";
 import { cancelOrderFlow } from "../services/orders/cancel.js";
+import { syncStockAlerts } from "../services/inventory/stockAlerts.js";
 import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
 import { providerForShipment, providerLabel } from "../lib/shipping/registry.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
@@ -248,6 +249,7 @@ export async function createProduct(req: Request, res: Response) {
   await setInventoryFields(handle, input.sku, input.status);
   await setShippingFields(handle, input);
   if (input.collections) await setProductCollections(handle, input.collections);
+  await syncStockAlerts([handle]);
   res.status(201).json({ ok: true, message: "Product created.", data: { handle } });
 }
 
@@ -303,6 +305,7 @@ export async function updateProduct(req: Request, res: Response) {
   await setInventoryFields(handle, input.sku, input.status);
   await setShippingFields(handle, input);
   if (input.collections) await setProductCollections(handle, input.collections);
+  await syncStockAlerts([handle]);
   res.json({ ok: true, message: "Product updated.", data: { handle } });
 }
 
@@ -802,6 +805,8 @@ export async function updateInventory(req: Request, res: Response) {
     .maybeSingle();
   if (error) throw new ApiError(500, error.message);
   if (!data) throw new ApiError(404, `Product not found: ${handle}`);
+  // Opens, updates or resolves this product's low-stock alert.
+  if (input.stock !== undefined) await syncStockAlerts([handle]);
 
   res.json({
     ok: true,

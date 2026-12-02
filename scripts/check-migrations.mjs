@@ -228,6 +228,38 @@ try {
   bad("whatsapp-delivery.sql", e.message.slice(0, 200));
 }
 
+// 12. stock-alerts.sql: one OPEN alert per product; resolved alerts kept.
+try {
+  for (const run of [1, 2]) await db.exec(fs.readFileSync(path.join(REPO, "stock-alerts.sql"), "utf8"));
+  ok("stock-alerts.sql (run twice)");
+  await db.query(`insert into public.stock_alerts (product_handle, stock, threshold) values ('p-stock', 4, 10)`);
+  await expectError("stock-alerts: a second OPEN alert for the same product is rejected", `insert into public.stock_alerts (product_handle, stock, threshold) values ('p-stock', 3, 10)`, [], "23505");
+  await db.query(`update public.stock_alerts set resolved_at = now() where product_handle = 'p-stock'`);
+  await db.query(`insert into public.stock_alerts (product_handle, stock, threshold) values ('p-stock', 2, 10)`)
+    .then(() => ok("stock-alerts: after resolution a NEW alert can open (history kept)"), (e) => bad("stock-alerts reopen", e.message));
+} catch (e) {
+  bad("stock-alerts.sql", e.message.slice(0, 200));
+}
+
+// 13. PRODUCTION REVERT (rollback/revert-to-pre-shiprocket.sql) on the fully migrated database:
+//     the old code's shipment insert (no provider) must be Delhivery again; nothing is lost.
+try {
+  const before = Number((await db.query(`select count(*)::int as n from public.orders`)).rows[0].n);
+  const beforeSh = Number((await db.query(`select count(*)::int as n from public.shipments`)).rows[0].n);
+  for (const run of [1, 2]) await db.exec(fs.readFileSync(path.join(REPO, "rollback", "revert-to-pre-shiprocket.sql"), "utf8"));
+  ok("rollback/revert-to-pre-shiprocket.sql (run twice)");
+  const o = (await db.query(`insert into public.orders (email, subtotal, status) values ('rev@b.in', 1999, 'cod_pending') returning id`)).rows[0].id;
+  const ins = await db.query(`insert into public.shipments (order_id, ref_no, status) values ($1::uuid, $2::text, 'pending') returning provider`, [o, String(o)]);
+  ins.rows[0]?.provider === "delhivery" ? ok("revert: the OLD code's shipment insert (no provider) is Delhivery again") : bad("revert default", JSON.stringify(ins.rows));
+  const sr = Number((await db.query(`select count(*)::int as n from public.shipments where provider = 'shiprocket'`)).rows[0].n);
+  sr >= 1 ? ok("revert: Shiprocket-era shipments keep provider='shiprocket' (history preserved)") : bad("revert history", String(sr));
+  const after = Number((await db.query(`select count(*)::int as n from public.orders`)).rows[0].n);
+  const afterSh = Number((await db.query(`select count(*)::int as n from public.shipments`)).rows[0].n);
+  after === before + 1 && afterSh === beforeSh + 1 ? ok("revert: no order or shipment lost") : bad("revert data loss", JSON.stringify({ before, after, beforeSh, afterSh }));
+} catch (e) {
+  bad("rollback revert", e.message.slice(0, 200));
+}
+
 for (const [s, n, d] of results) console.log(`${s}  ${n}${d ? "  — " + d : ""}`);
 const failed = results.filter((r) => r[0] === "FAIL").length;
 console.log(`\n${results.length - failed} passed, ${failed} failed`);

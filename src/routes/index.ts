@@ -67,6 +67,7 @@ import {
   whatsappNotifyTest,
   orderWhatsappLog,
 } from "../controllers/whatsappHealth.controller.js";
+import { ackStockAlert, getStockAlerts, putStockAlertThreshold } from "../controllers/stockAlerts.controller.js";
 import { whatsappDeliveries, whatsappWebhookReceive, whatsappWebhookVerify } from "../controllers/whatsappWebhook.controller.js";
 import {
   cancelOrder,
@@ -269,6 +270,10 @@ router.delete("/admin/products/:handle", asyncHandler(deleteProduct));
 router.get("/admin/products/:handle/collections", asyncHandler(getProductCollections));
 // Inventory
 router.get("/admin/inventory", asyncHandler(listInventory));
+// Low-stock alerts on the dashboard (threshold is an admin setting, default 10).
+router.get("/admin/stock-alerts", asyncHandler(getStockAlerts));
+router.post("/admin/stock-alerts/:id/acknowledge", asyncHandler(ackStockAlert));
+router.put("/admin/stock-alerts/threshold", asyncHandler(putStockAlertThreshold));
 router.patch("/admin/inventory/:handle", asyncHandler(updateInventory));
 // Collections
 router.get("/admin/collections", asyncHandler(listAdminCollections));
