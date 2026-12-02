@@ -1,7 +1,9 @@
 import type { Request, Response } from "express";
+import { z } from "zod";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { uploadProductImage } from "../lib/storage.js";
+import { cancelOrderFlow } from "../services/orders/cancel.js";
 import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
 import { providerForShipment, providerLabel } from "../lib/shipping/registry.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
@@ -1171,4 +1173,18 @@ export async function getAccounts(_req: Request, res: Response) {
       returns: returnsList,
     },
   });
+}
+
+const adminCancelSchema = z.object({ reason: z.string().trim().min(1, "A cancellation reason is required").max(300) });
+
+/**
+ * POST /api/admin/orders/:id/cancel { reason } — an admin cancels an order
+ * through the SAME flow as the customer (services/orders/cancel.ts):
+ * Shiprocket confirmed first, then the order, stock released exactly once.
+ * Shipped / delivered orders are refused (handle them as returns).
+ */
+export async function cancelAdminOrder(req: Request, res: Response) {
+  const { reason } = adminCancelSchema.parse(req.body ?? {});
+  const order = await cancelOrderFlow({ orderId: req.params.id, by: "admin", reason });
+  res.json({ ok: true, message: "Order cancelled.", order });
 }

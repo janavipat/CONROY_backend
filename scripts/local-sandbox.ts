@@ -181,7 +181,7 @@ w.db.seed("shipment_events", [
 ]);
 }
 
-const { parsePackagingConfig } = await import("../src/lib/shipping/package.js");
+const { parsePackagingConfig, buildPackage } = await import("../src/lib/shipping/package.js");
 const boxes = parsePackagingConfig();
 console.log(`Local config from: ${local.sources.join(", ") || "test fixtures only"}`);
 console.log(
@@ -193,7 +193,7 @@ console.log(
         : "REAL API, read-only (login + approved GETs; booking and pickup disabled)"
   }`,
 );
-console.log(`Packaging: ${JSON.stringify(boxes.boxes)}${boxes.errors.length ? ` ERRORS: ${boxes.errors.join(" ")}` : ""}`);
+console.log(`Packaging: ${boxes.bagWeightG === null ? "plastic bag weight NOT configured" : `bag ${boxes.bagWeightG} g`}; measured parcels for ${Object.keys(boxes.parcels).join(", ") || "no"} bag count(s)${boxes.errors.length ? ` ERRORS: ${boxes.errors.join(" ")}` : ""}`);
 console.log(`Pickup: location "${env.SHIPROCKET_PICKUP_LOCATION}", PIN ${env.SHIPROCKET_PICKUP_PINCODE}`);
 
 // Admin review of the held Shiprocket order (one-order mode), in front of the app:
@@ -231,18 +231,18 @@ outer.get("/api/local/shiprocket/pending", adminOnly, async (_req, res) => {
   const shipment = orderId ? w.db.rows("shipments").find((r) => r.order_id === orderId) ?? null : null;
   // Read-only GET /orders?search=<order id> on the real account.
   const existingInShiprocket = orderId && live ? await activeProvider().findExisting?.(orderId).catch(() => null) : null;
-  const box = boxes.boxes[0];
   const items = order ? w.db.rows("order_items").filter((i) => i.order_id === order.id) : [];
-  const units = items.reduce((n, i) => n + Number(i.quantity ?? 0), 0);
+  const weights = new Map(w.db.rows("products").map((p) => [String(p.handle), p.weight_g as number | null]));
+  const packed = buildPackage(items.map((i) => ({ title: String(i.title), quantity: Number(i.quantity), weightG: weights.get(String(i.product_handle)) ?? null })));
+  const box = packed.ok ? packed.pkg : null;
   // Read-only courier serviceability for the order's delivery PIN (the PIN check).
   let serviceability: unknown = null;
   if (order && live && box) {
-    const weightG = units * 500 + box.boxWeightG;
     const svc = await activeProvider().checkServiceability({
       deliveryPincode: String(order.ship_pincode ?? ""),
       cod: order.status === "cod_pending",
-      weightG,
-      dimensionsCm: { length: box.lengthCm, breadth: box.breadthCm, height: box.heightCm },
+      weightG: box.weightG,
+      dimensionsCm: box.dimensionsCm,
     });
     // Shiprocket answers an unknown PIN with HTTP 200 and { status: 404, message: "Invalid Pincode: …" }.
     const reply = svc.raw as { status?: number; message?: string } | null;
@@ -289,11 +289,14 @@ outer.get("/api/local/shiprocket/pending", adminOnly, async (_req, res) => {
           last_error: shipment.last_error ?? null,
         }
       : null,
-    packaging: box ? { ...box, note: "TEMPORARY TEST VALUES — not verified commercial shipping measurements", trouserWeightG: 500 } : null,
+    packaging: box ?? (packed.ok ? null : { errors: packed.errors }),
     serviceability,
     pending: state.pending,
     validation: state.pending && box
-      ? validatePayload(state.pending.payload, { pickupLocation: env.SHIPROCKET_PICKUP_LOCATION, box, itemWeightG: 500 })
+      ? validatePayload(state.pending.payload, {
+          pickupLocation: env.SHIPROCKET_PICKUP_LOCATION,
+          parcel: { weightG: box.weightG, lengthCm: box.dimensionsCm.length, breadthCm: box.dimensionsCm.breadth, heightCm: box.dimensionsCm.height, label: box.boxCode },
+        })
       : null,
     approved: state.approved,
     sent: state.sent,

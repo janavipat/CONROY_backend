@@ -58,9 +58,10 @@ after(async () => {
   await server.close();
 });
 
-test("1. the storefront's COD checkout request (no session token) is accepted and saved", async () => {
-  // Exactly what src/services/orders.ts createOrder() sends.
+test("1. the storefront's COD checkout request (signed-in customer) is accepted and saved", async () => {
+  // Exactly what src/services/orders.ts createOrder() sends, with the session.
   const res = await api(server.url, "POST", "/orders", {
+    token: w.token("+919876543210"),
     body: {
       email: "buyer@example.test",
       paymentMethod: "cod",
@@ -91,13 +92,13 @@ test("3. the held payload passes every required-field check", () => {
   const { pending } = approvalState(files);
   const checks = validatePayload(pending!.payload, {
     pickupLocation: "warehouse",
-    box: { lengthCm: 35, breadthCm: 25, heightCm: 8, boxWeightG: 100 },
-    itemWeightG: 500,
+    // TEST fixture: 500 g trouser + one 20 g bag, the measured 1-bag parcel 30×25×3.
+    parcel: { weightG: 520, lengthCm: 30, breadthCm: 25, heightCm: 3, label: "poly-bag×1" },
   });
   const failed = checks.filter((c) => !c.ok);
   assert.deepEqual(failed, [], JSON.stringify(failed));
   assert.equal(pending!.payload.payment_method, "COD");
-  assert.equal(pending!.payload.weight, 0.6);
+  assert.equal(pending!.payload.weight, 0.52);
   assert.equal(pending!.payload.pickup_location, "warehouse");
 });
 

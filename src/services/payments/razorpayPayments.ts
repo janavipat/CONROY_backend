@@ -74,7 +74,7 @@ export class PaymentIntentsUnavailable extends ApiError {
 
 /* ─────────────────────────────── Anomalies ─────────────────────────────── */
 
-export type AnomalyKind = "unknown_order" | "amount_mismatch" | "extra_payment" | "missing_contact";
+export type AnomalyKind = "unknown_order" | "amount_mismatch" | "extra_payment" | "missing_contact" | "out_of_stock";
 
 /**
  * Records something a person must look at (usually: money taken that needs a
@@ -287,6 +287,8 @@ export async function confirmRazorpayPayment(params: {
       payment: { provider: "razorpay", razorpay_order_id: intent.razorpay_order_id, razorpay_payment_id: payment.id },
       // Don't hold the claim while the courier is called: finish the intent first.
       fulfilment: "defer",
+      // Paid already: a shortfall can't refuse the order — it is held instead.
+      reserveStock: "flag",
     })) as Record<string, unknown>;
   } catch (err) {
     // A unique payment index fired: a concurrent caller won. Link to theirs.
@@ -312,6 +314,23 @@ export async function confirmRazorpayPayment(params: {
       orderId: order.id as string,
       detail: "Paid order created without complete delivery details; it can't ship until they are added.",
     });
+  }
+
+  /*
+   * Stock ran out between payment start (checked) and confirmation (this
+   * reservation lost the race). The money is captured, so the order exists —
+   * but it is NOT sent to Shiprocket; it is flagged for a refund decision.
+   */
+  const shortfall = order.stockShortfall as { handle: string; requested: number; available: number }[] | undefined;
+  if (shortfall?.length) {
+    await recordPaymentAnomaly({
+      kind: "out_of_stock",
+      razorpayOrderId: intent.razorpay_order_id,
+      razorpayPaymentId: payment.id,
+      orderId: order.id as string,
+      detail: `Paid, but out of stock at confirmation: ${shortfall.map((s) => `${s.handle} (wanted ${s.requested}, had ${s.available})`).join(", ")}. Not sent to the courier — refund or restock.`,
+    });
+    return { order, idempotent: false };
   }
 
   // Now the courier booking and confirmation message — after the claim is released.

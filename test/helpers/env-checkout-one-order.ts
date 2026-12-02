@@ -15,5 +15,4 @@ applyTestEnv({
   CUSTOMER_AUTH_MODE: "soft",
   SHIPROCKET_PICKUP_LOCATION: "warehouse",
   SHIPROCKET_PICKUP_PINCODE: "360005",
-  SHIPPING_PACKAGES: JSON.stringify([{ code: "TEMP-TEST-2", maxUnits: 2, lengthCm: 35, breadthCm: 25, heightCm: 8, boxWeightG: 100 }]),
 });

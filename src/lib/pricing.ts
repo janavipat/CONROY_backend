@@ -3,6 +3,7 @@ import { ApiError } from "../middleware/errors.js";
 import { enqueueCreateShipmentJob, fireShipmentJobNow } from "../services/shipping/jobs.js";
 import { notifyOrderEvent } from "./orderNotifications.js";
 import { writeWithOptionalColumns, isMissingColumnError } from "./dbCompat.js";
+import { reserveOrderStock, shortfallMessage, type StockShortfall } from "./inventory.js";
 import { deriveSku } from "./shipping/package.js";
 
 /**
@@ -138,6 +139,13 @@ export async function persistOrder(params: {
   offerCode?: string | null;
   /** The storefront's Idempotency-Key for this checkout attempt (shipping-v4.sql). */
   checkoutKey?: string | null;
+  /**
+   * Take the order's units out of stock (inventory-v2.sql) before it is
+   * fulfilled. "strict" (COD): a shortfall deletes the just-saved order and
+   * refuses it (409). "flag" (prepaid — the money is already captured): the
+   * order is kept but not sent for fulfilment; the caller records it.
+   */
+  reserveStock?: "strict" | "flag";
   payment?: {
     provider: string;
     razorpay_order_id?: string;
@@ -246,7 +254,20 @@ export async function persistOrder(params: {
     }
   }
 
-  if (params.fulfilment !== "defer" && (params.status === "paid" || params.status === "cod_pending")) {
+  let stockShortfall: StockShortfall[] | undefined;
+  if (params.reserveStock) {
+    const reserved = await reserveOrderStock(order.id as string);
+    if (!reserved.ok) {
+      if (params.reserveStock === "strict") {
+        await supabaseAdmin.from("orders").delete().eq("id", order.id);
+        const titles = new Map(cart.lineItems.map((li) => [li.product_handle, li.title]));
+        throw new ApiError(409, shortfallMessage(reserved.shortfall, titles), { code: "OUT_OF_STOCK", shortfall: reserved.shortfall });
+      }
+      stockShortfall = reserved.shortfall;
+    }
+  }
+
+  if (!stockShortfall && params.fulfilment !== "defer" && (params.status === "paid" || params.status === "cod_pending")) {
     await confirmOrderFulfilment(
       {
         id: order.id as string,
@@ -260,7 +281,7 @@ export async function persistOrder(params: {
     );
   }
 
-  return { ...order, ...shipFields, discount, offer_code: params.offerCode ?? null, items: cart.lineItems };
+  return { ...order, ...shipFields, discount, offer_code: params.offerCode ?? null, items: cart.lineItems, ...(stockShortfall ? { stockShortfall } : {}) };
 }
 
 /**

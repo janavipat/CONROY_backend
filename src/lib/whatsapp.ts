@@ -1,5 +1,37 @@
 import { env } from "../config/env.js";
 import { ApiError } from "../middleware/errors.js";
+import { supabaseAdmin } from "./supabase.js";
+
+/**
+ * The recipient as Meta needs it: E.164 WITH '+' and the country code.
+ * Refuses anything else rather than letting Meta guess a country code.
+ */
+export function whatsappRecipient(toE164: string): string {
+  const compact = toE164.replace(/[\s()-]/g, "");
+  if (!/^\+[1-9][0-9]{7,14}$/.test(compact)) {
+    throw new ApiError(400, "Enter the mobile number with its country code.");
+  }
+  return compact;
+}
+
+/** Last 4 digits only — enough to match a delivery report, never the full number. */
+export function maskedRecipient(toE164: string): string {
+  return `…${toE164.replace(/\D/g, "").slice(-4)}`;
+}
+
+/**
+ * Records an accepted send (whatsapp-delivery.sql), so the delivery-status
+ * webhook can attach "delivered" / "failed" + Meta's error to it. Accepted is
+ * NOT delivered: Meta reports delivery later, asynchronously. Best-effort.
+ */
+export async function recordWhatsappSend(wamid: string, kind: "otp" | "notification", toE164: string, template: string): Promise<void> {
+  if (!wamid) return;
+  const { error } = await supabaseAdmin.from("whatsapp_message_status").upsert(
+    { wamid, kind, template, recipient: maskedRecipient(toE164), status: "accepted", updated_at: new Date().toISOString() },
+    { onConflict: "wamid", ignoreDuplicates: true },
+  );
+  if (error) console.warn("WhatsApp send not recorded (run whatsapp-delivery.sql):", error.message);
+}
 
 /**
  * True once the WhatsApp Cloud API is configured: an access token, the sender's
@@ -87,8 +119,15 @@ export async function sendWhatsappTemplate(
   bodyParams: string[] = [],
   extra: Array<Record<string, unknown>> = [],
 ): Promise<string> {
-  // WhatsApp expects digits only, without the leading '+'.
-  const to = toE164.replace(/^\+/, "");
+  /*
+   * Sent WITH the leading '+'. Meta: "If the plus sign is omitted, your
+   * business phone number's country calling code is prepended to the
+   * customer's phone number" — so "919876543210" from CONROY's Indian number
+   * went to +91 919876543210, a wrong number. Meta still answered 200 with a
+   * message id; the message was simply never delivered. (Root cause of OTPs
+   * and notifications that "were sent" but never arrived.)
+   */
+  const to = whatsappRecipient(toE164);
   const url = `https://graph.facebook.com/${GRAPH_VERSION}/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
 
   const components: Array<Record<string, unknown>> = [];
@@ -155,11 +194,15 @@ export async function sendWhatsappOtp(toE164: string, code: string): Promise<str
         ]
       : [];
 
-  return sendWhatsappTemplate(
+  const wamid = await sendWhatsappTemplate(
     toE164,
     env.WHATSAPP_TEMPLATE_NAME,
     env.WHATSAPP_TEMPLATE_LANG,
     [code],
     extra,
   );
+  // Never the code; the recipient masked.
+  console.log(`WhatsApp OTP accepted by Meta: ${wamid || "(no id)"} → ${maskedRecipient(toE164)}`);
+  await recordWhatsappSend(wamid, "otp", toE164, env.WHATSAPP_TEMPLATE_NAME);
+  return wamid;
 }

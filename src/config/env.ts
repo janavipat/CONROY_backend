@@ -27,6 +27,13 @@ const EnvSchema = z.object({
   OTP_TEST_CODE: z.string().default("123456"),
   // Default country code applied to bare local numbers (India).
   OTP_DEFAULT_COUNTRY_CODE: z.string().default("+91"),
+  // The OTP channel. "whatsapp" (CONROY's required channel): if WhatsApp is
+  // not fully configured, sending FAILS LOUDLY — it never silently falls back
+  // to SMS. "sms" is an explicit opt-in to Twilio / Supabase phone auth.
+  OTP_CHANNEL: z.enum(["whatsapp", "sms"]).default("whatsapp"),
+  // How long a code stays valid. Keep it equal to (or above) the expiry the
+  // approved WhatsApp authentication template states to the customer.
+  OTP_TTL_MINUTES: z.coerce.number().int().min(1).max(15).default(5),
 
   // WhatsApp Cloud API (OTP via WhatsApp — no SMS, so no India DLT needed).
   // ACCESS_TOKEN is SECRET — server-side only. Free for ~1,000 conversations/mo.
@@ -35,6 +42,11 @@ const EnvSchema = z.object({
   WHATSAPP_TEMPLATE_NAME: z.string().default(""),
   WHATSAPP_TEMPLATE_LANG: z.string().default("en_US"),
   WHATSAPP_OTP_BUTTON: z.string().default("true"),
+  // Delivery-status webhook (Meta app → Webhooks → "messages" field):
+  // VERIFY_TOKEN answers Meta's subscription challenge; APP_SECRET verifies the
+  // X-Hub-Signature-256 of every delivery. Without both, the endpoint refuses.
+  WHATSAPP_WEBHOOK_VERIFY_TOKEN: z.string().default(""),
+  WHATSAPP_APP_SECRET: z.string().default(""),
 
   // WhatsApp order/refund lifecycle notifications ("utility" templates, sent
   // from the same number as OTP). Each template name is overridable so a
@@ -130,12 +142,13 @@ const EnvSchema = z.object({
   // has been retired; shipments booked with it before the switch keep their
   // rows (provider = 'delhivery') and stay readable, nothing calls its API.
   //
-  // The packed parcels CONROY ships in, as JSON. No defaults on purpose: a
-  // shipment is never booked with a guessed box or weight — until this is set
-  // (and every product has weight_g), booking stops with a clear error.
-  //   [{"code":"S","maxUnits":1,"lengthCm":30,"breadthCm":25,"heightCm":4,"boxWeightG":60}, …]
-  // The smallest box whose maxUnits covers the order's unit count is used.
-  SHIPPING_PACKAGES: z.string().default(""),
+  // CONROY's plastic-bag packaging, MEASURED (no defaults: a shipment is never
+  // booked with a guessed weight or size — until set, and until every product
+  // has weight_g, the Shiprocket order stops with an error naming what's missing):
+  //   {"bagWeightG": <grams of ONE empty bag>,
+  //    "parcels": {"1": {"lengthCm":…,"breadthCm":…,"heightCm":…}, "2": {…}, "3": {…}}}
+  // parcels = the packed parcel's measured outer size for that many bags (1 bag per item).
+  SHIPPING_PACKAGING: z.string().default(""),
 
   // ─── Shiprocket ────────────────────────────────────────────────────────
   // mock → in-process fake API, no network (default; development and tests)

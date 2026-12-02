@@ -311,7 +311,17 @@ export async function startPhoneOtp(req: Request, res: Response) {
   }
 
   // WhatsApp Cloud API — the primary channel (no SMS, so no India DLT needed).
-  if (whatsappConfigured) {
+  // WhatsApp is the required channel. Never fall back to SMS silently: a
+  // deployment missing its WhatsApp settings used to slip into SMS (Twilio /
+  // Supabase) without anyone noticing. SMS only by explicit OTP_CHANNEL=sms.
+  if (env.OTP_CHANNEL === "whatsapp" && !whatsappConfigured) {
+    console.error(
+      "WhatsApp OTP is not configured (WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_TEMPLATE_NAME are all required) — no code was sent.",
+    );
+    throw new ApiError(503, "Sign-in codes are temporarily unavailable. Please try again shortly.");
+  }
+
+  if (whatsappConfigured && env.OTP_CHANNEL === "whatsapp") {
     const code = generateOtp();
     // Send first — only store the code once WhatsApp has accepted the message.
     await sendWhatsappOtp(e164, code);
@@ -353,7 +363,7 @@ export async function startPhoneOtp(req: Request, res: Response) {
     const code = generateOtp();
     // Send first — only store the code once Twilio has accepted the SMS, so a
     // failed send never leaves a code the user can't receive.
-    await sendSms(e164, `${code} is your CONROY verification code. It expires in 1 minute.`);
+    await sendSms(e164, `${code} is your CONROY verification code. It expires in ${env.OTP_TTL_MINUTES} minutes.`);
     await saveOtp(e164, code);
     return res.json({
       ok: true,
@@ -422,7 +432,7 @@ export async function verifyPhoneOtp(req: Request, res: Response) {
   // then issue a lightweight session (same shape the mock path returns).
   // checkOtp() is channel-agnostic — it just validates whatever code
   // saveOtp() stored, regardless of which channel sent it.
-  if (whatsappConfigured || twilioConfigured) {
+  if ((env.OTP_CHANNEL === "whatsapp" && whatsappConfigured) || (env.OTP_CHANNEL === "sms" && twilioConfigured)) {
     const result = await checkOtp(e164, code);
     if (!result.ok) throw new ApiError(401, result.reason ?? "Invalid code.");
     await finalizeAuth(e164, { mode, email: email || undefined, fullName });
@@ -434,7 +444,13 @@ export async function verifyPhoneOtp(req: Request, res: Response) {
     });
   }
 
-  // Fallback: Supabase validates the OTP and returns a session.
+  // WhatsApp channel without WhatsApp configured: no code was ever sent, so
+  // there is nothing Supabase SMS could verify either.
+  if (env.OTP_CHANNEL === "whatsapp") {
+    throw new ApiError(503, "Sign-in codes are temporarily unavailable. Please try again shortly.");
+  }
+
+  // Fallback (OTP_CHANNEL=sms only): Supabase validates the OTP and returns a session.
   const { data, error } = await supabaseAnon.auth.verifyOtp({
     phone: e164,
     token: code,

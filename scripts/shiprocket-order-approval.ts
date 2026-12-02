@@ -111,7 +111,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  */
 export function validatePayload(
   p: Record<string, unknown>,
-  expected: { pickupLocation: string; box: { lengthCm: number; breadthCm: number; heightCm: number; boxWeightG: number }; itemWeightG: number },
+  expected: { pickupLocation: string; parcel: { weightG: number; lengthCm: number; breadthCm: number; heightCm: number; label: string } },
 ): PayloadCheck[] {
   const checks: PayloadCheck[] = [];
   const add = (field: string, ok: boolean, note?: string) => checks.push({ field, ok, value: p[field], ...(note ? { note } : {}) });
@@ -149,11 +149,12 @@ export function validatePayload(
   const discount = Number(p.total_discount ?? 0);
   add("sub_total", p.sub_total === lines - discount, `items ₹${lines} − discount ₹${discount}`);
   add("shipping_charges", Number.isInteger(p.shipping_charges) && (p.shipping_charges as number) >= 0);
-  add("length", p.length === expected.box.lengthCm, `${expected.box.lengthCm} cm (temporary box)`);
-  add("breadth", p.breadth === expected.box.breadthCm, `${expected.box.breadthCm} cm (temporary box)`);
-  add("height", p.height === expected.box.heightCm, `${expected.box.heightCm} cm (temporary box)`);
-  const weightKg = (units * expected.itemWeightG + expected.box.boxWeightG) / 1000;
-  add("weight", p.weight === weightKg, `${units} × ${expected.itemWeightG} g + ${expected.box.boxWeightG} g box = ${weightKg} kg`);
+  const ex = expected.parcel;
+  add("length", p.length === ex.lengthCm, `${ex.lengthCm} cm (${ex.label})`);
+  add("breadth", p.breadth === ex.breadthCm, `${ex.breadthCm} cm (${ex.label})`);
+  add("height", p.height === ex.heightCm, `${ex.heightCm} cm (${ex.label})`);
+  const weightKg = ex.weightG / 1000;
+  add("weight", p.weight === weightKg, `${units} item(s): products + plastic bags = ${weightKg} kg`);
   return checks;
 }
 

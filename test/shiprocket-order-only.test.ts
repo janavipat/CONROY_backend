@@ -107,7 +107,7 @@ test("order-only: a retry finds the existing order and does NOT create a second 
   assert.equal(paths().filter((p) => p.includes("/courier/assign") || p.includes("/generate") || p.includes("/manifests")).length, 0);
 });
 
-test("order-only: the transport refuses every shipment operation and cancel, sending nothing", async () => {
+test("order-only: the transport refuses every shipment operation (AWB, label, pickup, manifest, AWB-cancel), sending nothing", async () => {
   installShiprocket(() => "x");
   for (const p of [
     "/v1/external/courier/assign/awb",
@@ -115,7 +115,6 @@ test("order-only: the transport refuses every shipment operation and cancel, sen
     "/v1/external/courier/generate/pickup",
     "/v1/external/manifests/generate",
     "/v1/external/manifests/print",
-    "/v1/external/orders/cancel",
     "/v1/external/orders/cancel/shipment/awbs",
   ]) {
     await assert.rejects(live({ method: "POST", path: p, body: {} }), ShiprocketWriteBlockedError, p);
@@ -123,13 +122,61 @@ test("order-only: the transport refuses every shipment operation and cancel, sen
   await assert.rejects(live({ method: "PATCH", path: CREATE_ORDER_PATH, body: {} }), ShiprocketWriteBlockedError);
   assert.equal(outbound.length, 0);
 
-  // And through the provider: pickup, label, manifest and cancel are all refused.
+  // And through the provider: pickup, label and manifest are all refused.
   const ref = { waybill: "AWB1", providerOrderId: "9001", providerShipmentId: "9101" };
   assert.equal((await shiprocketProvider.requestPickup(ref)).ok, false);
   assert.equal((await shiprocketProvider.generateLabel(ref)).ok, false);
   assert.equal((await shiprocketProvider.generateManifest(ref)).ok, false);
-  assert.notEqual((await shiprocketProvider.cancelBooking({ ...ref, booked: true })).outcome, "cancelled");
+  // Cancel by AWB (a booked shipment) is a booking operation: refused too.
+  assert.notEqual((await shiprocketProvider.cancelBooking({ waybill: "AWB1", booked: true })).outcome, "cancelled");
   assert.equal(outbound.length, 0);
+});
+
+test("order-only: cancelling the Shiprocket ORDER is allowed — status read, cancel sent, result confirmed", async () => {
+  let status = "NEW";
+  let cancels = 0;
+  stubHost(HOST, (req) => {
+    const p = req.url.pathname;
+    if (p.endsWith("/auth/login")) return json({ token: "t" });
+    if (p === "/v1/external/orders/show/9001") return json({ data: { id: 9001, status } });
+    if (p === "/v1/external/orders/cancel") {
+      cancels++;
+      status = "CANCELED";
+      return json({ status_code: 200, message: "Order cancelled successfully." });
+    }
+    return json({ message: `unexpected ${req.method} ${p}` }, 500);
+  });
+  const r = await shiprocketProvider.cancelBooking({ providerOrderId: "9001", booked: true });
+  assert.equal(r.outcome, "cancelled", r.message);
+  assert.deepEqual(paths(), ["POST /v1/external/auth/login", "GET /v1/external/orders/show/9001", "POST /v1/external/orders/cancel", "GET /v1/external/orders/show/9001"]);
+  // Duplicate: already cancelled → no second cancel request.
+  const again = await shiprocketProvider.cancelBooking({ providerOrderId: "9001", booked: true });
+  assert.equal(again.outcome, "cancelled");
+  assert.equal(cancels, 1);
+});
+
+test("order-only: an order already with the courier is NOT cancelled (that's a return)", async () => {
+  stubHost(HOST, (req) => {
+    const p = req.url.pathname;
+    if (p.endsWith("/auth/login")) return json({ token: "t" });
+    if (p === "/v1/external/orders/show/9001") return json({ data: { id: 9001, status: "PICKED UP" } });
+    return json({ message: "unexpected" }, 500);
+  });
+  const r = await shiprocketProvider.cancelBooking({ providerOrderId: "9001", booked: true });
+  assert.equal(r.outcome, "in_transit");
+  assert.equal(paths().filter((x) => x.includes("/orders/cancel")).length, 0, "no cancel request sent");
+});
+
+test("order-only: Shiprocket unreachable during cancel → 'failed' (nothing confirmed, caller changes nothing)", async () => {
+  stubHost(HOST, (req) => {
+    const p = req.url.pathname;
+    if (p.endsWith("/auth/login")) return json({ token: "t" });
+    if (p === "/v1/external/orders/show/9001") return json({ data: { id: 9001, status: "NEW" } });
+    if (p === "/v1/external/orders/cancel") throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+    return json({ message: "unexpected" }, 500);
+  });
+  const r = await shiprocketProvider.cancelBooking({ providerOrderId: "9001", booked: true });
+  assert.equal(r.outcome, "failed");
 });
 
 test("local guard: create-order passes only in --create-one-order mode", () => {

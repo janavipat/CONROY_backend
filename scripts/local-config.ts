@@ -6,7 +6,7 @@ import path from "node:path";
  * Local sandbox configuration from the gitignored local-data/ folder and the
  * Shiprocket credentials file outside every repository:
  *
- *   local-data/shipping-packages.json     → SHIPPING_PACKAGES (TEMPORARY TEST CONFIGURATION)
+ *   local-data/shipping-packaging.json    → SHIPPING_PACKAGING (plastic bags, measured)
  *   local-data/shiprocket-pickup.json     → SHIPROCKET_PICKUP_LOCATION, SHIPROCKET_PICKUP_PINCODE
  *   ~/.conroy/shiprocket.local.env        → SHIPROCKET_API_EMAIL, SHIPROCKET_API_PASSWORD
  *
@@ -104,10 +104,12 @@ export function loadLocalConfig(opts: { credentialsPath?: string } = {}): LocalC
   const overrides: Record<string, string> = {};
   const sources: string[] = [];
 
-  if (existsSync(file("shipping-packages.json"))) {
-    const cfg = JSON.parse(readFileSync(file("shipping-packages.json"), "utf8")) as { SHIPPING_PACKAGES: unknown[] };
-    overrides.SHIPPING_PACKAGES = JSON.stringify(cfg.SHIPPING_PACKAGES);
-    sources.push("local-data/shipping-packages.json (TEMPORARY TEST CONFIGURATION)");
+  // Plastic-bag packaging (SHIPPING_PACKAGING). Only real measurements belong
+  // here; without the file, Shiprocket creation stops with "not configured".
+  if (existsSync(file("shipping-packaging.json"))) {
+    const cfg = JSON.parse(readFileSync(file("shipping-packaging.json"), "utf8")) as { SHIPPING_PACKAGING: unknown };
+    overrides.SHIPPING_PACKAGING = JSON.stringify(cfg.SHIPPING_PACKAGING);
+    sources.push("local-data/shipping-packaging.json");
   }
 
   if (existsSync(file("shiprocket-pickup.json"))) {

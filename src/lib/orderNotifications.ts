@@ -1,6 +1,6 @@
 import { env } from "../config/env.js";
 import { supabaseAdmin } from "./supabase.js";
-import { sendWhatsappTemplate, whatsappSenderConfigured } from "./whatsapp.js";
+import { maskedRecipient, recordWhatsappSend, sendWhatsappTemplate, whatsappSenderConfigured } from "./whatsapp.js";
 import type { TrackingMilestone } from "./shipping/provider.js";
 
 /**
@@ -405,7 +405,8 @@ export async function notifyOrderEvent(
         .eq("order_id", row.id)
         .eq("event", event)
         .eq("status", "sent");
-      console.log(`WhatsApp ${event} -> ${to} (order ${row.id}) id=${messageId}`);
+      await recordWhatsappSend(messageId, "notification", to, template.name);
+      console.log(`WhatsApp ${event} -> ${maskedRecipient(to)} (order ${row.id}) id=${messageId}`);
     } catch (sendErr) {
       const message = sendErr instanceof Error ? sendErr.message : String(sendErr);
       // Downgrade the claim so the index frees up and a retry can happen,

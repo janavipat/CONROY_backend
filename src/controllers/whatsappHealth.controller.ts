@@ -76,7 +76,45 @@ interface MetaTemplate {
   language: string;
   status: string;
   category: string;
-  components?: Array<{ type: string; text?: string }>;
+  components?: Array<{ type: string; text?: string; buttons?: Array<{ type?: string; otp_type?: string }> }>;
+}
+
+/**
+ * Checks the OTP template — the one the login depends on — against what the
+ * server sends (sendWhatsappOtp): one body variable (the code), plus the
+ * copy-code button parameter unless WHATSAPP_OTP_BUTTON=false. Each mismatch
+ * is a send Meta rejects (132001 wrong name/language, 132000 parameter count).
+ */
+export function checkOtpTemplate(live: MetaTemplate[]): { template: string; lang: string; ok: boolean; problems: string[]; meta: Record<string, unknown> | null } {
+  const name = env.WHATSAPP_TEMPLATE_NAME;
+  const lang = env.WHATSAPP_TEMPLATE_LANG;
+  const problems: string[] = [];
+  if (!name) problems.push("WHATSAPP_TEMPLATE_NAME is not set — no OTP can be sent.");
+  const byName = live.filter((t) => t.name === name);
+  const exact = byName.find((t) => t.language === lang);
+  const match = exact ?? byName[0];
+  if (name && byName.length === 0) problems.push(`No template named "${name}" exists on this WhatsApp account.`);
+  else if (name && !exact) {
+    problems.push(`Exists, but not in language "${lang}" — found: ${byName.map((t) => t.language).join(", ")}. Set WHATSAPP_TEMPLATE_LANG to match exactly.`);
+  }
+  if (match) {
+    if (match.status !== "APPROVED") problems.push(`Template status is ${match.status}, not APPROVED.`);
+    if (match.category?.toUpperCase() !== "AUTHENTICATION") {
+      problems.push(`Category is ${match.category}; an OTP should use an AUTHENTICATION template.`);
+    }
+    const buttons = match.components?.find((c) => c.type?.toUpperCase() === "BUTTONS")?.buttons ?? [];
+    const hasOtpButton = buttons.some((b) => b.type?.toUpperCase() === "OTP" || b.type?.toUpperCase() === "URL");
+    const sendsButton = env.WHATSAPP_OTP_BUTTON !== "false";
+    if (sendsButton && !hasOtpButton) problems.push("The server sends a copy-code button parameter but the template has no OTP button — set WHATSAPP_OTP_BUTTON=false or use a template with one.");
+    if (!sendsButton && hasOtpButton) problems.push("The template has an OTP button but WHATSAPP_OTP_BUTTON=false — Meta requires the code for the button too.");
+  }
+  return {
+    template: name,
+    lang,
+    ok: problems.length === 0,
+    problems,
+    meta: match ? { status: match.status, category: match.category, language: match.language } : null,
+  };
 }
 
 /** How many {{n}} placeholders a template's BODY declares. */
@@ -170,11 +208,14 @@ export async function whatsappTemplates(_req: Request, res: Response) {
     };
   });
 
+  const otp = checkOtpTemplate(live);
   res.json({
-    ok: checks.every((c) => c.ok),
+    ok: otp.ok && checks.every((c) => c.ok),
     data: {
       lang,
       notificationsEnabled,
+      // The login OTP template — checked first: sign-in depends on it.
+      otp,
       checks,
       // Everything on the account, so an admin can spot a name they meant to use.
       allTemplates: live.map((t) => ({

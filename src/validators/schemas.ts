@@ -229,7 +229,7 @@ export const adminProductSchema = z.object({
     .default([]),
   // Shipping. weightG is the product's own weight in grams — required before
   // it can ship: a shipment is never booked with a guessed weight. The parcel's
-  // dimensions come from the configured packaging (SHIPPING_PACKAGES), not
+  // dimensions come from the configured packaging (SHIPPING_PACKAGING), not
   // from per-product sizes. isShippable defaults true (every product is physical).
   weightG: z.coerce.number().int().nonnegative().nullable().optional(),
   lengthCm: z.coerce.number().nonnegative().nullable().optional(),

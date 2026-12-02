@@ -34,12 +34,17 @@ const fakes: Record<string, string> = {
   CUSTOMER_AUTH_MODE: "enforce",
   PAYMENTS_ALLOW_DEMO_CHECKOUT: "false",
   CRON_SECRET: "cron-test",
-  // TEST FIXTURE ONLY — invented boxes for the tests. CONROY's real packaging
-  // has not been supplied yet and is deliberately not configured anywhere.
-  SHIPPING_PACKAGES: JSON.stringify([
-    { code: "TEST-S", maxUnits: 1, lengthCm: 30, breadthCm: 25, heightCm: 4, boxWeightG: 60 },
-    { code: "TEST-M", maxUnits: 3, lengthCm: 35, breadthCm: 28, heightCm: 10, boxWeightG: 120 },
-  ]),
+  // TEST FIXTURE ONLY — invented plastic-bag values for the tests. CONROY's
+  // real bag weight and measured parcel sizes have not been supplied yet and
+  // are deliberately not configured anywhere else.
+  SHIPPING_PACKAGING: JSON.stringify({
+    bagWeightG: 20,
+    parcels: {
+      "1": { lengthCm: 30, breadthCm: 25, heightCm: 3 },
+      "2": { lengthCm: 30, breadthCm: 25, heightCm: 6 },
+      "3": { lengthCm: 32, breadthCm: 26, heightCm: 9 },
+    },
+  }),
   WHATSAPP_DELIVERY: "simulate",
   SHIPROCKET_MODE: "mock",
   SHIPROCKET_LIVE_BOOKING_ENABLED: "false",

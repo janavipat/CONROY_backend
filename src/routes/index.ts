@@ -3,7 +3,7 @@ import multer from "multer";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { sharedRateLimit } from "../middleware/rateLimit.js";
 import { requireAdmin } from "../middleware/adminAuth.js";
-import { requireCustomer } from "../middleware/customerAuth.js";
+import { requireCustomer, requireSignedIn } from "../middleware/customerAuth.js";
 import { getSettings, updateSettings } from "../controllers/settings.controller.js";
 import {
   createShipmentAction,
@@ -67,6 +67,7 @@ import {
   whatsappNotifyTest,
   orderWhatsappLog,
 } from "../controllers/whatsappHealth.controller.js";
+import { whatsappDeliveries, whatsappWebhookReceive, whatsappWebhookVerify } from "../controllers/whatsappWebhook.controller.js";
 import {
   cancelOrder,
   createOrder,
@@ -100,6 +101,7 @@ import {
   listAllOrders,
   getAdminOrder,
   deleteAdminOrder,
+  cancelAdminOrder,
   listDeletedOrders,
   restoreAdminOrder,
   purgeAdminOrder,
@@ -165,6 +167,9 @@ router.get("/jobs/shipment/run", asyncHandler(runShipmentJobs));
 // Shiprocket tracking webhook. Path deliberately avoids "sr", "kr",
 // "shiprocket" and "kartrocket", which Shiprocket refuses in webhook URLs.
 router.post("/webhooks/courier/ship-events", asyncHandler(courierEventsWebhook));
+// WhatsApp delivery statuses (Meta "messages" webhook) — signature-verified.
+router.get("/webhooks/whatsapp", whatsappWebhookVerify);
+router.post("/webhooks/whatsapp", asyncHandler(whatsappWebhookReceive));
 // Razorpay payment webhook (payment.captured / order.paid / payment.failed).
 router.post("/webhooks/razorpay", asyncHandler(razorpayWebhook));
 // Simulated Shiprocket label/manifest PDFs. 404 unless SHIPROCKET_MODE=mock
@@ -183,28 +188,31 @@ router.post("/wishlist/toggle", asyncHandler(toggleLike));
 router.get("/wishlist", asyncHandler(listLikes));
 
 // Orders
+// Purchasing and cancelling need a signed-in customer in EVERY auth mode
+// (requireSignedIn): no guest checkout, no acting for a phone number by name.
+// Sign-in first, so the rate limit counts the session's phone.
 router.post(
   "/orders",
+  requireSignedIn("body.phone"),
   sharedRateLimit({ bucket: "order-create", windowSeconds: 60, max: 10 }),
-  requireCustomer("body.phone"),
   asyncHandler(createOrder),
 );
 router.get("/orders", requireCustomer("query.phone"), asyncHandler(listOrdersByPhone));
 router.get("/orders/:id", requireCustomer(), asyncHandler(getOrder));
 // Customer-initiated cancellation of an eligible order.
-router.patch("/orders/:id/cancel", requireCustomer("body.phone"), asyncHandler(cancelOrder));
+router.patch("/orders/:id/cancel", requireSignedIn("body.phone"), asyncHandler(cancelOrder));
 
 // Payments (Razorpay online checkout: create order → verify signature → place)
 router.post(
   "/payments/razorpay/order",
+  requireSignedIn("body.phone"),
   sharedRateLimit({ bucket: "payment-create", windowSeconds: 60, max: 15 }),
-  requireCustomer("body.phone"),
   asyncHandler(createPaymentOrder),
 );
 router.post(
   "/payments/razorpay/verify",
+  requireSignedIn("body.phone"),
   sharedRateLimit({ bucket: "payment-verify", windowSeconds: 60, max: 20 }),
-  requireCustomer("body.phone"),
   asyncHandler(verifyPayment),
 );
 
@@ -279,6 +287,7 @@ router.post("/admin/whatsapp/test", asyncHandler(whatsappTest));
 // (name, language, status, variable count) — a mismatch is otherwise only
 // discovered when a real customer misses a real message.
 router.get("/admin/whatsapp/templates", asyncHandler(whatsappTemplates));
+router.get("/admin/whatsapp/deliveries", asyncHandler(whatsappDeliveries));
 // Sends one lifecycle template with sample values, to any number.
 router.post("/admin/whatsapp/notify-test", asyncHandler(whatsappNotifyTest));
 router.get("/admin/orders", asyncHandler(listAllOrders));
@@ -297,6 +306,7 @@ router.post("/admin/orders/:orderId/shipment/label", asyncHandler(regenerateLabe
 router.post("/admin/orders/:orderId/shipment/manifest", asyncHandler(generateManifestAction));
 router.post("/admin/shipments/drain", asyncHandler(drainShipmentJobs));
 router.post("/admin/orders/:orderId/shipment", asyncHandler(createShipmentAction));
+router.post("/admin/orders/:id/cancel", asyncHandler(cancelAdminOrder));
 router.get("/admin/customers", asyncHandler(listCustomers));
 router.get("/admin/customers/:phone/activity", asyncHandler(customerActivity));
 router.get("/admin/accounts", asyncHandler(getAccounts));

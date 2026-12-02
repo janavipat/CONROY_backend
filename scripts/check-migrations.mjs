@@ -168,6 +168,66 @@ await db.exec(fs.readFileSync(path.join(REPO, "cancel-order.sql"), "utf8").repla
 await db.query(`update public.orders set fulfillment_status = 'Manifested' where id = '44444444-4444-4444-4444-444444444444'`)
   .then(() => ok("cancel-order.sql re-run keeps 'Manifested' allowed"), (e) => bad("cancel-order re-run", e.message));
 
+// 11. inventory-v2.sql: one-time initial stock, reserve/release.
+await db.exec(`
+  insert into public.products (id, handle, title, color, fit, price, currency, sizes, stock) values
+    ('p-zero', 'p-zero', 'Never stocked', 'x', 'x', 1000, 'INR', '{32}', 0),
+    ('p-stock', 'p-stock', 'Has stock', 'x', 'x', 1000, 'INR', '{32}', 7)
+  on conflict do nothing;`);
+for (const run of [1, 2]) {
+  try {
+    await db.exec(fs.readFileSync(path.join(REPO, "inventory-v2.sql"), "utf8"));
+    ok(`migration inventory-v2.sql (run ${run})`);
+  } catch (e) {
+    bad(`migration inventory-v2.sql (run ${run})`, e.message.slice(0, 300));
+  }
+}
+const stocks = Object.fromEntries((await db.query(`select handle, stock from public.products where handle in ('p-zero','p-stock')`)).rows.map((r) => [r.handle, r.stock]));
+stocks["p-zero"] === 50 && stocks["p-stock"] === 7 ? ok("inventory: stock 0 → 50, existing stock (7) preserved") : bad("inventory init", JSON.stringify(stocks));
+const mig = (await db.query(`select detail from public.data_migrations where id = 'initial-stock-50'`)).rows;
+mig.length === 1 ? ok(`inventory: one-time step recorded once (${JSON.stringify(mig[0].detail).slice(0, 120)})`) : bad("inventory record", JSON.stringify(mig));
+// A product that sells out to 0 later is NOT reset by a re-run.
+await db.query(`update public.products set stock = 0 where handle = 'p-zero'`);
+await db.exec(fs.readFileSync(path.join(REPO, "inventory-v2.sql"), "utf8"));
+(await db.query(`select stock from public.products where handle = 'p-zero'`)).rows[0].stock === 0
+  ? ok("inventory: re-run never resets stock again (sold-out 0 stays 0)")
+  : bad("inventory re-run reset stock");
+await db.query(`update public.products set stock = 3 where handle = 'p-zero'`);
+const ord = (await db.query(`insert into public.orders (email, subtotal, status) values ('a@b.in', 2000, 'cod_pending') returning id`)).rows[0].id;
+await db.query(`insert into public.order_items (order_id, product_handle, title, size, fit, price, quantity) values ($1,'p-zero','x','32','x',1000,2), ($1,'p-stock','x','32','x',1000,1)`, [ord]);
+const r1 = (await db.query(`select public.reserve_order_stock($1) as r`, [ord])).rows[0].r;
+const afterR = Object.fromEntries((await db.query(`select handle, stock from public.products where handle in ('p-zero','p-stock')`)).rows.map((r) => [r.handle, r.stock]));
+r1.ok === true && afterR["p-zero"] === 1 && afterR["p-stock"] === 6 ? ok("reserve: decrements every product of the order") : bad("reserve", JSON.stringify({ r1, afterR }));
+const r2 = (await db.query(`select public.reserve_order_stock($1) as r`, [ord])).rows[0].r;
+const afterR2 = (await db.query(`select stock from public.products where handle = 'p-zero'`)).rows[0].stock;
+r2.already === true && afterR2 === 1 ? ok("reserve: idempotent (second call changes nothing)") : bad("reserve idempotent", JSON.stringify({ r2, afterR2 }));
+const big = (await db.query(`insert into public.orders (email, subtotal, status) values ('a@b.in', 2000, 'cod_pending') returning id`)).rows[0].id;
+await db.query(`insert into public.order_items (order_id, product_handle, title, size, fit, price, quantity) values ($1,'p-stock','x','32','x',1000,1), ($1,'p-zero','x','32','x',1000,5)`, [big]);
+const r3 = (await db.query(`select public.reserve_order_stock($1) as r`, [big])).rows[0].r;
+const afterR3 = Object.fromEntries((await db.query(`select handle, stock from public.products where handle in ('p-zero','p-stock')`)).rows.map((r) => [r.handle, r.stock]));
+r3.ok === false && r3.shortfall?.[0]?.handle === "p-zero" && afterR3["p-stock"] === 6 && afterR3["p-zero"] === 1
+  ? ok("reserve: shortfall → nothing taken (all-or-nothing rollback), shortfall reported")
+  : bad("reserve shortfall", JSON.stringify({ r3, afterR3 }));
+const rel1 = (await db.query(`select public.release_order_stock($1) as r`, [ord])).rows[0].r;
+const rel2 = (await db.query(`select public.release_order_stock($1) as r`, [ord])).rows[0].r;
+const afterRel = Object.fromEntries((await db.query(`select handle, stock from public.products where handle in ('p-zero','p-stock')`)).rows.map((r) => [r.handle, r.stock]));
+rel1.released === true && rel2.released === false && afterRel["p-zero"] === 3 && afterRel["p-stock"] === 7
+  ? ok("release: restores exactly once (second release is a no-op)")
+  : bad("release", JSON.stringify({ rel1, rel2, afterRel }));
+const relBig = (await db.query(`select public.release_order_stock($1) as r`, [big])).rows[0].r;
+relBig.released === false ? ok("release: an order never reserved restores nothing") : bad("release unreserved", JSON.stringify(relBig));
+await expectError("stock can't go negative", `update public.products set stock = -1 where handle = 'p-stock'`, [], "23514");
+await db.query(`insert into public.payment_anomalies (kind, razorpay_order_id, detail) values ('out_of_stock', 'order_x', 'test')`)
+  .then(() => ok("anomaly kind out_of_stock accepted"), (e) => bad("anomaly out_of_stock", e.message));
+try {
+  await db.exec(fs.readFileSync(path.join(REPO, "whatsapp-delivery.sql"), "utf8"));
+  await db.exec(fs.readFileSync(path.join(REPO, "whatsapp-delivery.sql"), "utf8"));
+  await db.query(`insert into public.whatsapp_message_status (wamid, kind, status) values ('wamid.1', 'otp', 'accepted')`);
+  ok("whatsapp-delivery.sql (run twice) + insert");
+} catch (e) {
+  bad("whatsapp-delivery.sql", e.message.slice(0, 200));
+}
+
 for (const [s, n, d] of results) console.log(`${s}  ${n}${d ? "  — " + d : ""}`);
 const failed = results.filter((r) => r[0] === "FAIL").length;
 console.log(`\n${results.length - failed} passed, ${failed} failed`);

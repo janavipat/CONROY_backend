@@ -114,7 +114,43 @@ export class FakeSupabase {
     return new Query(this, name);
   }
 
-  async rpc() {
+  /**
+   * The inventory-v2.sql functions, with the same semantics (JavaScript runs
+   * each call to completion without interleaving, which is what the SQL's
+   * row locks guarantee). Any other function: "not available".
+   */
+  async rpc(fn: string, args: Record<string, unknown> = {}) {
+    if (this.missingTables.has(`rpc:${fn}`)) return { data: null, error: { code: "PGRST202", message: `Could not find the function public.${fn}` } };
+    const orderId = args.p_order_id;
+    if (fn === "reserve_order_stock" || fn === "release_order_stock") {
+      const order = this.table("orders").find((o) => o.id === orderId);
+      if (!order) return { data: { ok: false, error: "order_not_found" }, error: null };
+      const qty = new Map<string, number>();
+      for (const i of this.table("order_items").filter((i) => i.order_id === orderId)) {
+        qty.set(String(i.product_handle), (qty.get(String(i.product_handle)) ?? 0) + Number(i.quantity));
+      }
+      const products = this.table("products");
+      if (fn === "reserve_order_stock") {
+        if (order.stock_reserved_at) return { data: { ok: true, already: true }, error: null };
+        const shortfall = [...qty]
+          .map(([handle, n]) => ({ handle, requested: n, available: Number(products.find((p) => p.handle === handle)?.stock ?? 0) }))
+          .filter((s) => s.available < s.requested);
+        if (shortfall.length) return { data: { ok: false, shortfall }, error: null };
+        for (const [handle, n] of qty) {
+          const p = products.find((x) => x.handle === handle)!;
+          p.stock = Number(p.stock ?? 0) - n;
+        }
+        order.stock_reserved_at = new Date().toISOString();
+        return { data: { ok: true }, error: null };
+      }
+      if (!order.stock_reserved_at || order.stock_restored_at) return { data: { ok: true, released: false }, error: null };
+      order.stock_restored_at = new Date().toISOString();
+      for (const [handle, n] of qty) {
+        const p = products.find((x) => x.handle === handle);
+        if (p) p.stock = Number(p.stock ?? 0) + n;
+      }
+      return { data: { ok: true, released: true }, error: null };
+    }
     return { data: null, error: { code: "PGRST202", message: "rpc not available in tests" } };
   }
 

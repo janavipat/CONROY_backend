@@ -39,7 +39,7 @@ test("checkout → payment → automatic Shiprocket booking → tracking → Wha
   assert.ok(r.shiprocketExchange.slice(0, 6).every((e) => e.status === 200));
   assert.equal(r.payload.order_id, r.orderId);
   assert.equal(r.payload.payment_method, "Prepaid");
-  assert.equal(r.payload.weight, 0.51);
+  assert.equal(r.payload.weight, 0.47, "450 g product + one 20 g plastic bag (test fixture)");
 
   // Tracking moved the order to Delivered.
   assert.ok(r.webhooks.every((h) => h.status === 200));

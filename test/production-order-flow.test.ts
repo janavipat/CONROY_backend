@@ -85,7 +85,7 @@ const jobFor = (orderId: string) => w.db.rows("shipment_jobs").find((j) => j.ord
 // ── COD ───────────────────────────────────────────────────────────────────────
 
 test("COD checkout → Shiprocket order created automatically, ids stored, no AWB/pickup", async () => {
-  const res = await api(server.url, "POST", "/orders", { body: COD() });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD() });
   assert.equal(res.status, 201, JSON.stringify(res.body));
   const orderId = res.body.data.id as string;
   const s = await shipmentFor(orderId, (r) => r?.stage === "order_created");
@@ -105,23 +105,25 @@ test("COD checkout → Shiprocket order created automatically, ids stored, no AW
 });
 
 test("COD: prices, discount and total come from the server, never the browser", async () => {
-  const res = await api(server.url, "POST", "/orders", { body: COD({ total: 1, discount: 99999, subtotal: 1, items: [{ ...CART[0], price: 1 }] }) });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD({ total: 1, discount: 99999, subtotal: 1, items: [{ ...CART[0], price: 1 }] }) });
   assert.equal(res.status, 201, JSON.stringify(res.body));
   const order = w.db.rows("orders")[0];
   assert.equal(order.subtotal, 1999, "catalogue price, not the 1 sent");
   assert.ok(Number(order.discount ?? 0) < 1999);
 });
 
-test("COD: 2 units → one 35×25×8 parcel of the summed weight; 3 units are refused at booking with a clear error", async () => {
-  const two = await api(server.url, "POST", "/orders", { body: COD({ items: [{ ...CART[0], quantity: 2 }] }) });
+test("COD: 2 units → 2 plastic bags, unit weight × 2 + bag weight × 2, the measured 2-bag parcel; an unmeasured bag count is refused clearly", async () => {
+  const two = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD({ items: [{ ...CART[0], quantity: 2 }] }) });
   const s2 = await shipmentFor(two.body.data.id, (r) => r?.stage === "order_created");
-  assert.equal(s2?.declared_g, 2 * 450 + 100);
-  assert.equal(creates[0].weight, (2 * 450 + 100) / 1000);
-  assert.deepEqual([creates[0].length, creates[0].breadth, creates[0].height], [35, 25, 8]);
-  const three = await api(server.url, "POST", "/orders", { body: COD({ items: [{ ...CART[0], quantity: 3 }] }) });
-  const s3 = await shipmentFor(three.body.data.id, (r) => r?.status === "failed");
-  assert.match(String(s3?.last_error), /No configured box holds 3 units/);
-  assert.equal(creates.length, 1, "nothing sent for the 3-unit order");
+  // TEST fixture: 450 g product, 20 g bag, measured 2-bag parcel 30×25×6.
+  assert.equal(s2?.declared_g, 2 * 450 + 2 * 20);
+  assert.equal(creates[0].weight, (2 * 450 + 2 * 20) / 1000);
+  assert.deepEqual([creates[0].length, creates[0].breadth, creates[0].height], [30, 25, 6]);
+  for (const p of w.db.table("products")) p.stock = 50;
+  const four = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD({ items: [{ ...CART[0], quantity: 4 }] }) });
+  const s4 = await shipmentFor(four.body.data.id, (r) => r?.status === "failed");
+  assert.match(String(s4?.last_error), /Parcel dimensions for 4 bags are not configured/);
+  assert.equal(creates.length, 1, "nothing sent for the 4-bag order");
 });
 
 // ── validation ────────────────────────────────────────────────────────────────
@@ -137,7 +139,7 @@ test("checkout validation: missing email, invalid PIN, missing address, empty ca
     [COD({ items: [] }), "items"],
   ];
   for (const [body, field] of cases) {
-    const res = await api(server.url, "POST", "/orders", { body });
+    const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body });
     assert.equal(res.status, 422, JSON.stringify(res.body));
     assert.ok((res.body.details as { path: string }[]).some((d) => d.path === field), `${field}: ${JSON.stringify(res.body.details)}`);
   }
@@ -146,14 +148,14 @@ test("checkout validation: missing email, invalid PIN, missing address, empty ca
 });
 
 test("unknown product or size → refused with a clear message", async () => {
-  const res = await api(server.url, "POST", "/orders", { body: COD({ items: [{ productHandle: "no-such-thing", size: "32", quantity: 1 }] }) });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD({ items: [{ productHandle: "no-such-thing", size: "32", quantity: 1 }] }) });
   assert.ok(res.status >= 400 && res.status < 500, JSON.stringify(res.body));
   assert.equal(w.db.rows("orders").length, 0);
 });
 
 test("a PIN Shiprocket says is invalid is stopped before anything is created in Shiprocket", async () => {
   mode = "invalidPin";
-  const res = await api(server.url, "POST", "/orders", { body: COD({ shipAddress: { ...SHIP_ADDRESS, pincode: "311210" } }) });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD({ shipAddress: { ...SHIP_ADDRESS, pincode: "311210" } }) });
   const s = await shipmentFor(res.body.data.id, (r) => r?.status === "failed");
   assert.match(String(s?.last_error), /No courier can deliver to 311210/);
   assert.equal(creates.length, 0);
@@ -163,7 +165,7 @@ test("a PIN Shiprocket says is invalid is stopped before anything is created in 
 
 test("duplicate Place Order (same Idempotency-Key, sequential AND concurrent) → one order, one Shiprocket order", async () => {
   const key = "ck_" + "a".repeat(24);
-  const send = () => api(server.url, "POST", "/orders", { body: COD(), headers: { "Idempotency-Key": key } });
+  const send = () => api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD(), headers: { "Idempotency-Key": key } });
   const first = await send();
   const [a, b] = await Promise.all([send(), send()]);
   assert.equal(first.status, 201);
@@ -177,13 +179,13 @@ test("duplicate Place Order (same Idempotency-Key, sequential AND concurrent) �
 });
 
 test("a malformed Idempotency-Key is refused", async () => {
-  const res = await api(server.url, "POST", "/orders", { body: COD(), headers: { "Idempotency-Key": "short" } });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD(), headers: { "Idempotency-Key": "short" } });
   assert.equal(res.status, 400);
   assert.equal(w.db.rows("orders").length, 0);
 });
 
 test("re-running the booking (admin button, job runner) never creates a second Shiprocket order", async () => {
-  const res = await api(server.url, "POST", "/orders", { body: COD() });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD() });
   const orderId = res.body.data.id as string;
   await shipmentFor(orderId, (r) => r?.stage === "order_created");
   const again = await createShipmentForOrder(orderId);
@@ -199,7 +201,7 @@ test("re-running the booking (admin button, job runner) never creates a second S
 
 test("Shiprocket down (5xx) → order kept, shipment failed + queued for retry; the retry creates it ONCE", async () => {
   mode = "fail503";
-  const res = await api(server.url, "POST", "/orders", { body: COD() });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD() });
   assert.equal(res.status, 201, "the customer's order is saved regardless");
   const orderId = res.body.data.id as string;
   const failed = await shipmentFor(orderId, (r) => r?.status === "failed");
@@ -215,7 +217,7 @@ test("Shiprocket down (5xx) → order kept, shipment failed + queued for retry; 
 
 test("timeout AFTER Shiprocket created the order → the retry adopts it, never creates a second", async () => {
   mode = "timeoutAfterCreate";
-  const res = await api(server.url, "POST", "/orders", { body: COD() });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD() });
   const orderId = res.body.data.id as string;
   await shipmentFor(orderId, (r) => r?.status === "failed");
   assert.equal(creates.length, 1, "it exists in Shiprocket");
@@ -229,7 +231,7 @@ test("timeout AFTER Shiprocket created the order → the retry adopts it, never 
 
 test("Shiprocket rejects the data (422) → permanent failure with Shiprocket's reason, no retry loop", async () => {
   mode = "reject422";
-  const res = await api(server.url, "POST", "/orders", { body: COD() });
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: COD() });
   const orderId = res.body.data.id as string;
   const s = await shipmentFor(orderId, (r) => r?.status === "failed");
   assert.match(String(s?.last_error), /billing pincode is invalid/);
@@ -240,7 +242,7 @@ test("Shiprocket rejects the data (422) → permanent failure with Shiprocket's 
 // ── prepaid ──────────────────────────────────────────────────────────────────
 
 async function startPayment(): Promise<string> {
-  const start = await api(server.url, "POST", "/payments/razorpay/order", { body: { items: CART, email: SHIP_EMAIL, phone: CUSTOMER, shipAddress: SHIP_ADDRESS, fullName: SHIP_ADDRESS.name } });
+  const start = await api(server.url, "POST", "/payments/razorpay/order", { token: w.token(CUSTOMER), body: { items: CART, email: SHIP_EMAIL, phone: CUSTOMER, shipAddress: SHIP_ADDRESS, fullName: SHIP_ADDRESS.name } });
   assert.equal(start.status < 300, true, JSON.stringify(start.body));
   return start.body.orderId as string;
 }
@@ -252,6 +254,7 @@ test("prepaid: nothing goes to Shiprocket until the payment is verified; then ex
   assert.equal(w.db.rows("orders").length, 0);
   const pay = w.razorpay.pay(rpOrder);
   const verify = await api(server.url, "POST", "/payments/razorpay/verify", {
+    token: w.token(CUSTOMER),
     body: { razorpayOrderId: rpOrder, razorpayPaymentId: pay.id, razorpaySignature: w.razorpay.sign(rpOrder, pay.id), shipAddress: SHIP_ADDRESS, email: SHIP_EMAIL },
   });
   assert.equal(verify.status < 300, true, JSON.stringify(verify.body));
@@ -265,10 +268,12 @@ test("prepaid: a forged signature or a failed payment never reaches Shiprocket",
   const rpOrder = await startPayment();
   const pay = w.razorpay.pay(rpOrder, { status: "failed", captured: false });
   const forged = await api(server.url, "POST", "/payments/razorpay/verify", {
+    token: w.token(CUSTOMER),
     body: { razorpayOrderId: rpOrder, razorpayPaymentId: pay.id, razorpaySignature: "forged", shipAddress: SHIP_ADDRESS, email: SHIP_EMAIL },
   });
   assert.ok(forged.status >= 400);
   const failed = await api(server.url, "POST", "/payments/razorpay/verify", {
+    token: w.token(CUSTOMER),
     body: { razorpayOrderId: rpOrder, razorpayPaymentId: pay.id, razorpaySignature: w.razorpay.sign(rpOrder, pay.id), shipAddress: SHIP_ADDRESS, email: SHIP_EMAIL },
   });
   assert.ok(failed.status >= 400, JSON.stringify(failed.body));

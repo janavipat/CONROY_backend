@@ -1,17 +1,27 @@
 import { env } from "../../config/env.js";
 
 /**
- * Package and SKU rules for shipments.
+ * Package and SKU rules for shipments — CONROY ships in PLASTIC (poly) BAGS.
  *
  * Kept free of database and network access so the rules can be unit-tested
- * and reasoned about on their own.
+ * and reasoned about on their own. No value here is ever guessed:
  *
- * No value here is ever guessed. The parcel's weight comes from each
- * product's own weight (products.weight_g) plus the configured weight of the
- * box it is packed in, and its dimensions are the configured outer size of
- * that box (SHIPPING_PACKAGES). Anything missing stops the booking with an
- * error that names exactly what is missing — a courier is never sent an
- * invented weight or size.
+ *   product weight   = Σ (each product's own unit weight, products.weight_g × quantity)
+ *   bags             = 1 per item (1 item = 1 bag, 2 items = 2 bags, …)
+ *   packaging weight = bag weight (SHIPPING_PACKAGING.bagWeightG) × bags
+ *   parcel weight    = product weight + packaging weight
+ *   dimensions       = the MEASURED outer size of the packed parcel for that
+ *                      number of bags (SHIPPING_PACKAGING.parcels["<bags>"]) —
+ *                      never one bag's size multiplied up
+ *
+ * One Shiprocket order = one parcel (one length × breadth × height × weight).
+ * Several separate pieces under one AWB (Shiprocket "MPS") must be enabled on
+ * the account by Shiprocket first, so an order's bags travel together as ONE
+ * parcel whose measured size is configured per bag count.
+ *
+ * Anything missing — a product's weight, the bag weight, the measured size
+ * for this many bags — stops the booking with an error naming exactly what to
+ * set. A courier is never sent an invented weight or size.
  */
 
 /**
@@ -35,27 +45,38 @@ export interface PackageDimensionsCm {
   height: number;
 }
 
-/** One packed parcel CONROY ships in (configured, never inferred). */
-export interface PackagingOption {
-  code: string;
-  /** Largest number of garments (units) this box holds. */
-  maxUnits: number;
-  lengthCm: number;
-  breadthCm: number;
-  heightCm: number;
-  /** Weight of the empty box plus packing material, in grams. */
-  boxWeightG: number;
+/** CONROY's packaging (SHIPPING_PACKAGING), measured — never inferred. */
+export interface PackagingConfig {
+  /** Weight of ONE empty plastic bag, grams. */
+  bagWeightG: number | null;
+  /** Measured outer size of the packed parcel, by number of bags in it. */
+  parcels: Record<number, PackageDimensionsCm>;
+  errors: string[];
+}
+
+export interface PackageLineBreakdown {
+  title: string;
+  quantity: number;
+  unitWeightG: number;
+  productWeightG: number;
+  bags: number;
+  packagingWeightG: number;
 }
 
 export interface ShipmentPackage {
-  /** Total parcel weight in grams: products + box. */
+  /** Total parcel weight in grams: products + bags. */
   weightG: number;
   /** Product weight alone, grams. */
   productWeightG: number;
+  /** Plastic bags alone, grams. */
+  packagingWeightG: number;
+  /** Number of plastic bags (= items). */
+  bags: number;
   dimensionsCm: PackageDimensionsCm;
-  /** Which configured box was used. */
+  /** Label for the packaging used, e.g. "poly-bag×2". */
   boxCode: string;
   units: number;
+  lines: PackageLineBreakdown[];
 }
 
 export interface PackageLine {
@@ -70,57 +91,66 @@ export type PackageResult = { ok: true; pkg: ShipmentPackage } | { ok: false; er
 const MIN_SIDE_CM = 0.5;
 
 /**
- * Parses SHIPPING_PACKAGES. Returns the valid boxes plus a description of
- * every invalid entry, so a misconfiguration is reported instead of skipped.
+ * Parses SHIPPING_PACKAGING:
+ *   {"bagWeightG": <g per empty bag>,
+ *    "parcels": {"1": {"lengthCm":…,"breadthCm":…,"heightCm":…}, "2": {…}, …}}
+ * Every invalid part is reported, not skipped.
  */
-export function parsePackagingConfig(raw: string = env.SHIPPING_PACKAGES): { boxes: PackagingOption[]; errors: string[] } {
-  if (!raw.trim()) return { boxes: [], errors: [] };
+export function parsePackagingConfig(raw: string = env.SHIPPING_PACKAGING): PackagingConfig {
+  const empty: PackagingConfig = { bagWeightG: null, parcels: {}, errors: [] };
+  if (!raw.trim()) return empty;
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
-    return { boxes: [], errors: ["SHIPPING_PACKAGES is not valid JSON."] };
+    return { ...empty, errors: ["SHIPPING_PACKAGING is not valid JSON."] };
   }
-  if (!Array.isArray(value)) return { boxes: [], errors: ["SHIPPING_PACKAGES must be a JSON array of boxes."] };
-
-  const boxes: PackagingOption[] = [];
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { ...empty, errors: ['SHIPPING_PACKAGING must be an object: {"bagWeightG": …, "parcels": {"1": {…}}}.'] };
+  }
+  const v = value as { bagWeightG?: unknown; parcels?: unknown };
   const errors: string[] = [];
-  value.forEach((entry, i) => {
-    const e = entry as Record<string, unknown>;
-    const label = typeof e?.code === "string" && e.code ? `box "${e.code}"` : `box #${i + 1}`;
-    const num = (k: string) => (typeof e?.[k] === "number" ? (e[k] as number) : NaN);
-    const problems: string[] = [];
-    if (typeof e?.code !== "string" || !e.code.trim()) problems.push("code");
-    if (!Number.isInteger(num("maxUnits")) || num("maxUnits") < 1) problems.push("maxUnits (whole number ≥ 1)");
-    for (const k of ["lengthCm", "breadthCm", "heightCm"]) if (!(num(k) > MIN_SIDE_CM)) problems.push(`${k} (> ${MIN_SIDE_CM})`);
-    if (!(num("boxWeightG") >= 0)) problems.push("boxWeightG (≥ 0)");
-    if (problems.length) {
-      errors.push(`SHIPPING_PACKAGES ${label}: invalid or missing ${problems.join(", ")}.`);
-      return;
+
+  let bagWeightG: number | null = null;
+  if (v.bagWeightG !== undefined && v.bagWeightG !== null) {
+    if (typeof v.bagWeightG === "number" && v.bagWeightG > 0) bagWeightG = v.bagWeightG;
+    else errors.push("SHIPPING_PACKAGING.bagWeightG must be a number of grams above 0.");
+  }
+
+  const parcels: Record<number, PackageDimensionsCm> = {};
+  if (v.parcels !== undefined) {
+    if (!v.parcels || typeof v.parcels !== "object" || Array.isArray(v.parcels)) {
+      errors.push("SHIPPING_PACKAGING.parcels must be an object keyed by number of bags.");
+    } else {
+      for (const [k, d] of Object.entries(v.parcels as Record<string, unknown>)) {
+        const bags = Number(k);
+        const e = d as Record<string, unknown>;
+        const num = (x: string) => (typeof e?.[x] === "number" ? (e[x] as number) : NaN);
+        const bad = ["lengthCm", "breadthCm", "heightCm"].filter((x) => !(num(x) > MIN_SIDE_CM));
+        if (!Number.isInteger(bags) || bags < 1) {
+          errors.push(`SHIPPING_PACKAGING.parcels key "${k}" must be a bag count (1, 2, 3 …).`);
+        } else if (bad.length) {
+          errors.push(`SHIPPING_PACKAGING.parcels["${k}"]: invalid or missing ${bad.join(", ")} (each > ${MIN_SIDE_CM} cm).`);
+        } else {
+          parcels[bags] = { length: num("lengthCm"), breadth: num("breadthCm"), height: num("heightCm") };
+        }
+      }
     }
-    boxes.push({
-      code: String(e.code).trim(),
-      maxUnits: num("maxUnits"),
-      lengthCm: num("lengthCm"),
-      breadthCm: num("breadthCm"),
-      heightCm: num("heightCm"),
-      boxWeightG: num("boxWeightG"),
-    });
-  });
-  return { boxes, errors };
+  }
+  return { bagWeightG, parcels, errors };
+}
+
+/** One bag per item — the client's packaging rule. */
+export function bagsFor(quantity: number): number {
+  return quantity;
 }
 
 /**
- * One parcel for the whole order.
- *
- * Weight: the sum of every unit's own product weight, plus the chosen box.
- * Dimensions: the chosen box's outer size — the final packed parcel.
- * Box: the smallest configured box (by capacity) that holds every unit.
- *
- * Returns every problem at once — missing product weights, no packaging
- * configured, no box big enough — so an operator can fix them in one go.
+ * The parcel for a whole order: weight per product and quantity, plastic bags
+ * per item, measured dimensions for that many bags. Returns every problem at
+ * once so an operator can fix them in one go.
  */
-export function buildPackage(lines: PackageLine[], config: { boxes: PackagingOption[]; errors: string[] } = parsePackagingConfig()): PackageResult {
+export function buildPackage(lines: PackageLine[], config: PackagingConfig = parsePackagingConfig()): PackageResult {
   const errors: string[] = [...config.errors];
 
   if (!lines.length) errors.push("The order has no items to pack.");
@@ -131,34 +161,48 @@ export function buildPackage(lines: PackageLine[], config: { boxes: PackagingOpt
   if (unweighed.length) {
     errors.push(`Product weight (products.weight_g) is not set for: ${[...new Set(unweighed.map((l) => l.title))].join(", ")}.`);
   }
-
-  const units = lines.reduce((n, l) => n + (Number.isInteger(l.quantity) && l.quantity > 0 ? l.quantity : 0), 0);
-  let box: PackagingOption | undefined;
-  if (!config.boxes.length) {
-    if (!config.errors.length) errors.push("No packaging is configured (SHIPPING_PACKAGES) — the parcel's dimensions and box weight are unknown.");
-  } else {
-    box = [...config.boxes].sort((a, b) => a.maxUnits - b.maxUnits).find((b) => b.maxUnits >= units);
-    if (!box) {
-      const largest = Math.max(...config.boxes.map((b) => b.maxUnits));
-      errors.push(
-        `No configured box holds ${units} units (largest holds ${largest}). Shiprocket bookings here are one parcel per order — ` +
-          "split shipments aren't supported, so pack and book this order manually.",
-      );
-    }
+  if (config.bagWeightG === null && !config.errors.length) {
+    errors.push("Plastic bag weight is not configured (SHIPPING_PACKAGING.bagWeightG) — weigh one empty bag.");
   }
 
-  if (errors.length || !box) return { ok: false, errors };
+  const units = lines.reduce((n, l) => n + (Number.isInteger(l.quantity) && l.quantity > 0 ? l.quantity : 0), 0);
+  const bags = bagsFor(units);
+  const dims = config.parcels[bags];
+  if (units > 0 && !dims && !config.errors.length) {
+    const known = Object.keys(config.parcels).sort((a, b) => Number(a) - Number(b));
+    errors.push(
+      `Parcel dimensions for ${bags} bag${bags === 1 ? "" : "s"} are not configured (SHIPPING_PACKAGING.parcels["${bags}"]) — ` +
+        `measure the packed parcel${known.length ? ` (configured: ${known.join(", ")} bag(s))` : ""}.`,
+    );
+  }
 
-  const productWeightG = lines.reduce((g, l) => g + (l.weightG as number) * l.quantity, 0);
-  const weightG = Math.round(productWeightG + box.boxWeightG);
+  if (errors.length || !dims || config.bagWeightG === null) return { ok: false, errors };
+
+  const bagG = config.bagWeightG;
+  const breakdown: PackageLineBreakdown[] = lines.map((l) => {
+    const lineBags = bagsFor(l.quantity);
+    return {
+      title: l.title,
+      quantity: l.quantity,
+      unitWeightG: l.weightG as number,
+      productWeightG: (l.weightG as number) * l.quantity,
+      bags: lineBags,
+      packagingWeightG: bagG * lineBags,
+    };
+  });
+  const productWeightG = breakdown.reduce((g, b) => g + b.productWeightG, 0);
+  const packagingWeightG = breakdown.reduce((g, b) => g + b.packagingWeightG, 0);
   return {
     ok: true,
     pkg: {
-      weightG,
+      weightG: Math.round(productWeightG + packagingWeightG),
       productWeightG: Math.round(productWeightG),
-      dimensionsCm: { length: box.lengthCm, breadth: box.breadthCm, height: box.heightCm },
-      boxCode: box.code,
+      packagingWeightG: Math.round(packagingWeightG),
+      bags,
+      dimensionsCm: dims,
+      boxCode: `poly-bag×${bags}`,
       units,
+      lines: breakdown,
     },
   };
 }

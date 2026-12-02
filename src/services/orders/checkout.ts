@@ -5,6 +5,7 @@ import { env } from "../../config/env.js";
 import { resolveCart, persistOrder } from "../../lib/pricing.js";
 import { computeDiscount } from "../../lib/offers.js";
 import { isMissingColumnError } from "../../lib/dbCompat.js";
+import { assertAvailable } from "../../lib/inventory.js";
 import type { createOrderSchema } from "../../validators/schemas.js";
 
 /**
@@ -59,6 +60,9 @@ export async function placeCodOrder(input: CheckoutInput, checkoutKey?: string):
   }
 
   const cart = await resolveCart(input.items);
+  // A clear "only N left" before anything is saved; the reservation below
+  // (persistOrder, reserveStock "strict") is what makes it race-proof.
+  await assertAvailable(cart.lineItems);
   // Re-apply the active offer server-side (never trust a client-sent discount).
   const offer = await computeDiscount(cart.lineItems, cart.subtotal, input.code);
 
@@ -75,6 +79,7 @@ export async function placeCodOrder(input: CheckoutInput, checkoutKey?: string):
       discount: offer.discount,
       offerCode: offer.code,
       checkoutKey: checkoutKey ?? null,
+      reserveStock: "strict",
     });
     return { order, replayed: false };
   } catch (err) {

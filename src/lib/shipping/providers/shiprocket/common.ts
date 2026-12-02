@@ -40,6 +40,15 @@ export function orderCreateBlockedReason(): string | null {
   return booking;
 }
 
+/**
+ * Why cancelling a Shiprocket ORDER (POST /orders/cancel) must not happen
+ * now, or null. Allowed wherever creating one is: an order CONROY may create
+ * automatically, it must also be able to cancel when the customer cancels.
+ */
+export function cancelBlockedReason(): string | null {
+  return orderCreateBlockedReason();
+}
+
 /** True when this run may create the order record but must stop before the AWB. */
 export function orderOnlyMode(): boolean {
   return orderCreateBlockedReason() === null && bookingBlockedReason() !== null;

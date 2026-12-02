@@ -33,6 +33,8 @@ export class ShiprocketWriteBlockedError extends Error {}
 
 /** Creates the Shiprocket order record (no AWB, pickup or label). */
 export const CREATE_ORDER_PATH = "/v1/external/orders/create/adhoc";
+/** Cancels Shiprocket orders by id (before pickup). */
+export const CANCEL_ORDER_PATH = "/v1/external/orders/cancel";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 /** Tokens are valid for 10 days (Shiprocket docs); renew a day early. */
@@ -133,7 +135,9 @@ const liveTransport: SrTransport = async <T>(req: SrRequest): Promise<SrResponse
   // The one exception: the order record itself, when order-only creation is
   // enabled (SHIPROCKET_LIVE_ORDER_CREATE_ENABLED) — never the AWB, label,
   // pickup, manifest or a cancel.
-  const orderRecordOnly = req.method === "POST" && req.path === CREATE_ORDER_PATH && env.shiprocketLiveOrderCreateAllowed;
+  // …and cancelling such an order when the customer cancels it.
+  const orderRecordOnly =
+    req.method === "POST" && (req.path === CREATE_ORDER_PATH || req.path === CANCEL_ORDER_PATH) && env.shiprocketLiveOrderCreateAllowed;
   if (req.method !== "GET" && !env.shiprocketLiveBookingAllowed && !orderRecordOnly) {
     throw new ShiprocketWriteBlockedError(`${req.method} ${req.path} refused: live Shiprocket booking is disabled (read-only).`);
   }

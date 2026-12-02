@@ -71,6 +71,27 @@ export function requireCustomer(...fields: IdentityField[]) {
 }
 
 /**
+ * A valid signed customer session is REQUIRED — whatever CUSTOMER_AUTH_MODE
+ * says. For purchasing and cancelling: guests cannot buy, and a direct API
+ * call can't act for a phone number it merely names (the session's phone is
+ * bound over any phone in the request).
+ */
+export function requireSignedIn(...fields: IdentityField[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const claims = verifyCustomerSession(bearerToken(req.headers.authorization));
+    if (claims) {
+      bind(req, claims.phone, fields);
+      return next();
+    }
+    if (!customerSessionsConfigured()) {
+      res.status(503).json({ ok: false, error: "Sign-in is temporarily unavailable." });
+      return;
+    }
+    res.status(401).json({ ok: false, code: "SIGN_IN_REQUIRED", error: "Please sign in to continue." });
+  };
+}
+
+/**
  * Ownership check for a single record looked up by id. A request with a
  * verified session may only see its own records (in every mode); without one,
  * only the legacy modes allow it.

@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { assertAvailable } from "../lib/inventory.js";
 import { ApiError } from "../middleware/errors.js";
 import { resolveCart } from "../lib/pricing.js";
 import { computeDiscount } from "../lib/offers.js";
@@ -29,6 +30,8 @@ import {
 export async function createPaymentOrder(req: Request, res: Response) {
   const input = razorpayOrderSchema.parse(req.body);
   const cart = await resolveCart(input.items);
+  // Out of stock is refused BEFORE the customer pays, not after.
+  await assertAvailable(cart.lineItems);
 
   if (cart.subtotal <= 0) throw new ApiError(400, "Order total must be greater than zero.");
 

@@ -46,8 +46,8 @@ test("booking follows the documented sequence and stores every Shiprocket detail
   ]);
 
   const svc = w.shiprocket.calls[0].query!;
-  assert.equal(svc.weight, "1.610", "real parcel weight: 450 + 2×520 g + 120 g box");
-  assert.deepEqual([svc.length, svc.breadth, svc.height], [35, 28, 10]);
+  assert.equal(svc.weight, "1.550", "real parcel weight: 450 + 2×520 g products + 3 bags × 20 g (test fixture)");
+  assert.deepEqual([svc.length, svc.breadth, svc.height], [32, 26, 9], "the measured 3-bag parcel (test fixture)");
 
   const [row] = w.db.rows("shipments");
   assert.equal(row.provider, "shiprocket");
@@ -58,8 +58,8 @@ test("booking follows the documented sequence and stores every Shiprocket detail
   assert.equal(row.tracking_url, `https://shiprocket.co/tracking/${row.waybill}`);
   assert.match(String(row.label_url), /\/dev\/shiprocket-mock\/label\/MOCK.+\.pdf$/);
   assert.match(String(row.manifest_url), /\/dev\/shiprocket-mock\/manifest\//);
-  assert.equal(row.declared_g, 1610);
-  assert.deepEqual([row.package_length_cm, row.package_breadth_cm, row.package_height_cm, row.package_box], [35, 28, 10, "TEST-M"]);
+  assert.equal(row.declared_g, 1550);
+  assert.deepEqual([row.package_length_cm, row.package_breadth_cm, row.package_height_cm, row.package_box], [32, 26, 9, "poly-bag×3"]);
   assert.equal(row.shipping_charge, 61, "the chosen courier's quoted rate");
   assert.equal(row.actual_weight_g, 500, "applied weight reported at AWB assignment");
   assert.equal(row.pickup_status, "requested");
@@ -361,8 +361,8 @@ test("admin order detail shows every shipment field; there is no courier choice"
   for (const k of ["shiprocketOrderId", "shipmentId", "courierName", "courierId", "awb", "trackingUrl", "labelUrl", "manifestUrl", "pickupStatus", "status"]) {
     assert.ok(s[k], `shipment.${k}`);
   }
-  assert.equal(s.packageWeightG, 510);
-  assert.deepEqual(s.packageDimensionsCm, { length: 30, breadth: 25, height: 4 });
+  assert.equal(s.packageWeightG, 470, "450 g product + one 20 g bag (test fixture)");
+  assert.deepEqual(s.packageDimensionsCm, { length: 30, breadth: 25, height: 3 });
   assert.equal(s.shippingCharge, 61);
 
   const list = await api(server.url, "GET", "/admin/orders", { headers: admin });

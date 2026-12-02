@@ -18,9 +18,18 @@ beforeEach(() => (w = newWorld()));
 
 const CART = [{ productHandle: "linen-ivory", size: "32", quantity: 1 }];
 
-test("current frontend: COD checkout without a session still works", async () => {
+test("guest checkout is refused even in soft mode: COD without a session → 401, nothing saved", async () => {
   const res = await api(server.url, "POST", "/orders", { body: { paymentMethod: "cod", email: SHIP_EMAIL, phone: CUSTOMER, items: CART, shipAddress: SHIP_ADDRESS } });
-  assert.equal(res.status, 201);
+  assert.equal(res.status, 401);
+  assert.equal(res.body.code, "SIGN_IN_REQUIRED");
+  assert.equal(w.db.rows("orders").length, 0);
+  const pay = await api(server.url, "POST", "/payments/razorpay/order", { body: { items: CART } });
+  assert.equal(pay.status, 401, "no guest payment either");
+});
+
+test("signed-in COD checkout works in soft mode, bound to the SESSION's phone (not the one sent)", async () => {
+  const res = await api(server.url, "POST", "/orders", { token: w.token(CUSTOMER), body: { paymentMethod: "cod", email: SHIP_EMAIL, phone: OTHER_CUSTOMER, items: CART, shipAddress: SHIP_ADDRESS } });
+  assert.equal(res.status, 201, JSON.stringify(res.body));
   assert.equal(w.db.rows("orders")[0].phone, CUSTOMER);
 });
 
@@ -31,11 +40,12 @@ test("current frontend: My Orders by phone still works; a legacy opaque token is
   assert.equal(res.body.count, 1);
 });
 
-test("current frontend: online payment without contact at payment start — verify supplies the address", async () => {
-  const start = await api(server.url, "POST", "/payments/razorpay/order", { body: { items: CART } });
+test("online payment without contact at payment start — verify supplies the address (signed in)", async () => {
+  const start = await api(server.url, "POST", "/payments/razorpay/order", { token: w.token(CUSTOMER), body: { items: CART } });
   assert.equal(start.status, 200);
   const pay = w.razorpay.pay(start.body.orderId);
   const v = await api(server.url, "POST", "/payments/razorpay/verify", {
+    token: w.token(CUSTOMER),
     body: { razorpayOrderId: start.body.orderId, razorpayPaymentId: pay.id, razorpaySignature: w.razorpay.sign(start.body.orderId, pay.id), phone: CUSTOMER, shipAddress: SHIP_ADDRESS },
   });
   assert.equal(v.status, 201);

@@ -17,35 +17,62 @@ test("SKU: product SKU wins; otherwise handle-size, sanitised and bounded", () =
   assert.ok(deriveSku(null, "x".repeat(80), "32").length <= 50);
 });
 
-/* ── Package weight + dimensions ───────────────────────────────────────── */
+/* ── Package: plastic bags (TEST FIXTURE values — not real measurements) ─ */
 
-const BOXES = parsePackagingConfig(
-  JSON.stringify([
-    { code: "S", maxUnits: 1, lengthCm: 30, breadthCm: 25, heightCm: 4, boxWeightG: 60 },
-    { code: "M", maxUnits: 3, lengthCm: 35, breadthCm: 28, heightCm: 10, boxWeightG: 120 },
-  ]),
+const BAGS = parsePackagingConfig(
+  JSON.stringify({
+    bagWeightG: 20,
+    parcels: { "1": { lengthCm: 30, breadthCm: 25, heightCm: 3 }, "2": { lengthCm: 30, breadthCm: 25, heightCm: 6 }, "3": { lengthCm: 32, breadthCm: 26, heightCm: 9 } },
+  }),
 );
 
-test("package: single item — product weight + box weight, the box's own dimensions", () => {
-  const r = buildPackage([{ title: "Linen", quantity: 1, weightG: 450 }], BOXES);
+test("package: 1 item — product weight + 1 bag; the measured 1-bag parcel", () => {
+  const r = buildPackage([{ title: "Linen", quantity: 1, weightG: 450 }], BAGS);
   assert.ok(r.ok);
-  assert.deepEqual(r.pkg, { weightG: 510, productWeightG: 450, dimensionsCm: { length: 30, breadth: 25, height: 4 }, boxCode: "S", units: 1 });
+  assert.equal(r.pkg.productWeightG, 450);
+  assert.equal(r.pkg.bags, 1);
+  assert.equal(r.pkg.packagingWeightG, 20);
+  assert.equal(r.pkg.weightG, 470);
+  assert.deepEqual(r.pkg.dimensionsCm, { length: 30, breadth: 25, height: 3 });
+  assert.equal(r.pkg.boxCode, "poly-bag×1");
 });
 
-test("package: multiple items — every unit counted (not one product's weight), smallest box that fits", () => {
+test("package: unit weight × quantity, 1 bag per item, bag weight × bags (2 and 3 items)", () => {
+  const two = buildPackage([{ title: "Twill", quantity: 2, weightG: 520 }], BAGS);
+  assert.ok(two.ok);
+  assert.equal(two.pkg.productWeightG, 1040);
+  assert.equal(two.pkg.bags, 2);
+  assert.equal(two.pkg.packagingWeightG, 40);
+  assert.equal(two.pkg.weightG, 1080);
+  assert.deepEqual(two.pkg.dimensionsCm, { length: 30, breadth: 25, height: 6 }, "the measured 2-bag size — not 1-bag × 2");
+  const three = buildPackage([{ title: "Twill", quantity: 3, weightG: 520 }], BAGS);
+  assert.ok(three.ok);
+  assert.equal(three.pkg.weightG, 3 * 520 + 3 * 20);
+  assert.equal(three.pkg.bags, 3);
+});
+
+test("package: multiple products with different weights — per product and quantity", () => {
   const r = buildPackage(
     [
       { title: "Linen", quantity: 1, weightG: 450 },
       { title: "Twill", quantity: 2, weightG: 520 },
     ],
-    BOXES,
+    BAGS,
   );
   assert.ok(r.ok);
-  assert.equal(r.pkg.productWeightG, 450 + 2 * 520);
-  assert.equal(r.pkg.weightG, 450 + 2 * 520 + 120);
-  assert.equal(r.pkg.boxCode, "M");
-  assert.deepEqual(r.pkg.dimensionsCm, { length: 35, breadth: 28, height: 10 });
-  assert.equal(gramsToKg(r.pkg.weightG), 1.61);
+  assert.deepEqual(
+    r.pkg.lines.map((l) => [l.title, l.unitWeightG, l.quantity, l.productWeightG, l.bags, l.packagingWeightG]),
+    [
+      ["Linen", 450, 1, 450, 1, 20],
+      ["Twill", 520, 2, 1040, 2, 40],
+    ],
+  );
+  assert.equal(r.pkg.productWeightG, 1490);
+  assert.equal(r.pkg.packagingWeightG, 60);
+  assert.equal(r.pkg.weightG, 1550);
+  assert.equal(r.pkg.bags, 3);
+  assert.deepEqual(r.pkg.dimensionsCm, { length: 32, breadth: 26, height: 9 });
+  assert.equal(gramsToKg(r.pkg.weightG), 1.55);
 });
 
 test("package: missing product weight is reported by name — never defaulted", () => {
@@ -55,27 +82,31 @@ test("package: missing product weight is reported by name — never defaulted", 
       { title: "Twill", quantity: 1, weightG: 0 },
       { title: "Denim", quantity: 1, weightG: 700 },
     ],
-    BOXES,
+    BAGS,
   );
   assert.equal(r.ok, false);
   assert.match(r.ok ? "" : r.errors.join(" "), /weight .* not set for: Linen, Twill/);
 });
 
-test("package: no packaging configured, invalid configuration, or too many units — all refused", () => {
+test("package: missing bag weight, missing measured size for N bags, invalid config — all refused, nothing invented", () => {
   const none = buildPackage([{ title: "Linen", quantity: 1, weightG: 450 }], parsePackagingConfig(""));
   assert.equal(none.ok, false);
-  assert.match(none.ok ? "" : none.errors[0], /No packaging is configured/);
+  const errs = none.ok ? "" : none.errors.join(" ");
+  assert.match(errs, /Plastic bag weight is not configured/);
+  assert.match(errs, /Parcel dimensions for 1 bag are not configured/);
 
-  const badCfg = parsePackagingConfig(JSON.stringify([{ code: "X", maxUnits: 1, lengthCm: 0.4, breadthCm: 25, heightCm: 4, boxWeightG: 60 }]));
-  assert.equal(badCfg.boxes.length, 0);
-  assert.match(badCfg.errors[0], /lengthCm/);
+  const four = buildPackage([{ title: "Linen", quantity: 4, weightG: 450 }], BAGS);
+  assert.equal(four.ok, false);
+  assert.match(four.ok ? "" : four.errors[0], /Parcel dimensions for 4 bags are not configured .*configured: 1, 2, 3/);
+
+  const bad = parsePackagingConfig(JSON.stringify({ bagWeightG: -1, parcels: { "1": { lengthCm: 0.4, breadthCm: 25, heightCm: 3 }, x: {} } }));
+  assert.equal(bad.bagWeightG, null);
+  assert.equal(Object.keys(bad.parcels).length, 0);
+  assert.equal(bad.errors.length, 3);
   assert.match(parsePackagingConfig("not json").errors[0], /not valid JSON/);
+  assert.match(parsePackagingConfig("[]").errors[0], /must be an object/);
 
-  const tooMany = buildPackage([{ title: "Linen", quantity: 4, weightG: 450 }], BOXES);
-  assert.equal(tooMany.ok, false);
-  assert.match(tooMany.ok ? "" : tooMany.errors[0], /No configured box holds 4 units/);
-
-  const badQty = buildPackage([{ title: "Linen", quantity: 0, weightG: 450 }], BOXES);
+  const badQty = buildPackage([{ title: "Linen", quantity: 0, weightG: 450 }], BAGS);
   assert.equal(badQty.ok, false);
 });
 
