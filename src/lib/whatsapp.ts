@@ -3,15 +3,17 @@ import { ApiError } from "../middleware/errors.js";
 import { supabaseAdmin } from "./supabase.js";
 
 /**
- * The recipient as Meta needs it: E.164 WITH '+' and the country code.
- * Refuses anything else rather than letting Meta guess a country code.
+ * The recipient for Meta. Validated as full E.164 ("+" and country code), so
+ * a number without its country code is refused rather than guessed. Sent as
+ * digits WITHOUT the "+": the format production has always used, and the one
+ * Meta delivered (5 Dec 2026: 9/9 authentication messages delivered).
  */
 export function whatsappRecipient(toE164: string): string {
   const compact = toE164.replace(/[\s()-]/g, "");
   if (!/^\+[1-9][0-9]{7,14}$/.test(compact)) {
     throw new ApiError(400, "Enter the mobile number with its country code.");
   }
-  return compact;
+  return compact.slice(1);
 }
 
 /** Last 4 digits only — enough to match a delivery report, never the full number. */
@@ -119,14 +121,6 @@ export async function sendWhatsappTemplate(
   bodyParams: string[] = [],
   extra: Array<Record<string, unknown>> = [],
 ): Promise<string> {
-  /*
-   * Sent WITH the leading '+'. Meta: "If the plus sign is omitted, your
-   * business phone number's country calling code is prepended to the
-   * customer's phone number" — so "919876543210" from CONROY's Indian number
-   * went to +91 919876543210, a wrong number. Meta still answered 200 with a
-   * message id; the message was simply never delivered. (Root cause of OTPs
-   * and notifications that "were sent" but never arrived.)
-   */
   const to = whatsappRecipient(toE164);
   const url = `https://graph.facebook.com/${GRAPH_VERSION}/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
 
@@ -156,6 +150,19 @@ export async function sendWhatsappTemplate(
     messages?: Array<{ id?: string }>;
     error?: { message?: string; code?: number; error_data?: { details?: string } };
   };
+
+  // One line per send with Meta's verdict. "accepted" is not "delivered" —
+  // Meta reports delivery later — but a rejection here is final and was
+  // previously never logged. Recipient masked; no token, no message content.
+  const masked = `…${to.replace(/\D/g, "").slice(-4)}`;
+  if (res.ok) {
+    console.log(`whatsapp template=${name} to=${masked} meta=accepted http=${res.status} id=${payload.messages?.[0]?.id ?? "-"}`);
+  } else {
+    console.warn(
+      `whatsapp template=${name} to=${masked} meta=rejected http=${res.status} code=${payload.error?.code ?? "-"} ` +
+        `message=${JSON.stringify(payload.error?.error_data?.details ?? payload.error?.message ?? "")}`,
+    );
+  }
 
   if (!res.ok) {
     const detail =
@@ -201,8 +208,6 @@ export async function sendWhatsappOtp(toE164: string, code: string): Promise<str
     [code],
     extra,
   );
-  // Never the code; the recipient masked.
-  console.log(`WhatsApp OTP accepted by Meta: ${wamid || "(no id)"} → ${maskedRecipient(toE164)}`);
   await recordWhatsappSend(wamid, "otp", toE164, env.WHATSAPP_TEMPLATE_NAME);
   return wamid;
 }

@@ -41,10 +41,10 @@ beforeEach(() => {
 
 const codeFrom = (req: Record<string, any>) => req.body.template.components[0].parameters[0].text as string;
 
-test("ROOT-CAUSE FIX: the recipient goes to Meta WITH '+' and the country code", () => {
-  assert.equal(whatsappRecipient("+919876543210"), "+919876543210");
-  assert.equal(whatsappRecipient("+91 98765-43210"), "+919876543210");
-  // Without '+', Meta prepends CONROY's own country code (+91) → wrong number. Refused instead.
+test("recipient: validated as full E.164, sent in production's proven format (digits, no '+')", () => {
+  assert.equal(whatsappRecipient("+919876543210"), "919876543210");
+  assert.equal(whatsappRecipient("+91 98765-43210"), "919876543210");
+  // A number without "+" and country code is refused, never guessed.
   assert.throws(() => whatsappRecipient("919876543210"), /country code/);
   assert.throws(() => whatsappRecipient("9876543210"), /country code/);
 });
@@ -59,7 +59,7 @@ test("send: the approved authentication template, code in body AND copy-code but
   const r = sent[0];
   assert.equal(r.path, "/v21.0/100200300/messages");
   assert.equal(r.auth, "Bearer test-wa-token");
-  assert.equal(r.body.to, "+919876543210");
+  assert.equal(r.body.to, "919876543210");
   assert.equal(r.body.template.name, "conroy_login_otp");
   assert.equal(r.body.template.language.code, "en");
   const [bodyC, buttonC] = r.body.template.components;

@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { ZodError } from "zod";
 import { supabaseAnon } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { env } from "../config/env.js";
@@ -269,8 +270,44 @@ export async function me(req: Request, res: Response) {
 
 /* ───────────────────────── Phone OTP login ──────────────────────────────── */
 
+/** Last 4 digits only — enough to match a support request, never the number. */
+function maskPhone(raw: unknown): string {
+  return `…${String(raw ?? "").replace(/\D/g, "").slice(-4)}`;
+}
+
+/**
+ * Logs one line per OTP request with its outcome, so a customer's "I never
+ * got the code" can be traced in the Vercel logs. Before this, a rejection by
+ * Meta (or any 4xx/5xx) went back to the browser but was never logged, so
+ * production kept no record of why a send failed. Never logs the code, the
+ * full number or any credential.
+ */
+function withOtpLog(
+  step: "start" | "verify",
+  handler: (req: Request, res: Response) => Promise<unknown>,
+) {
+  return async (req: Request, res: Response) => {
+    const started = Date.now();
+    const body = (req.body ?? {}) as { phone?: unknown; mode?: unknown };
+    const tag = `otp-${step} mode=${String(body.mode ?? "signin")} to=${maskPhone(body.phone)}`;
+    try {
+      await handler(req, res);
+      console.log(`${tag} result=${res.statusCode} ms=${Date.now() - started}`);
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : err instanceof ZodError ? 422 : 500;
+      const reason = err instanceof ZodError ? "validation" : err instanceof Error ? err.message : String(err);
+      console.warn(`${tag} result=${status} ms=${Date.now() - started} reason=${JSON.stringify(reason)}`);
+      throw err;
+    }
+  };
+}
+
 /** POST /api/auth/phone/start — sends an OTP to the phone (WhatsApp). */
-export async function startPhoneOtp(req: Request, res: Response) {
+export const startPhoneOtp = withOtpLog("start", startPhoneOtpHandler);
+/** POST /api/auth/phone/verify — verifies the OTP and returns a session. */
+export const verifyPhoneOtp = withOtpLog("verify", verifyPhoneOtpHandler);
+
+async function startPhoneOtpHandler(req: Request, res: Response) {
   const { phone, mode } = phoneStartSchema.parse(req.body);
   const e164 = toE164(phone);
 
@@ -383,8 +420,7 @@ export async function startPhoneOtp(req: Request, res: Response) {
   res.json({ ok: true, mock: false, phone: e164, message: "A verification code has been sent by SMS." });
 }
 
-/** POST /api/auth/phone/verify — verifies the OTP and returns a session. */
-export async function verifyPhoneOtp(req: Request, res: Response) {
+async function verifyPhoneOtpHandler(req: Request, res: Response) {
   const { phone, code, email, mode, fullName } = phoneVerifySchema.parse(req.body);
   const e164 = toE164(phone);
 
