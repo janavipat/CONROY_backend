@@ -118,6 +118,19 @@ export async function sendWhatsappTemplate(
     error?: { message?: string; code?: number; error_data?: { details?: string } };
   };
 
+  // One line per send with Meta's verdict. "accepted" is not "delivered" —
+  // Meta reports delivery later — but a rejection here is final and was
+  // previously never logged. Recipient masked; no token, no message content.
+  const masked = `…${to.replace(/\D/g, "").slice(-4)}`;
+  if (res.ok) {
+    console.log(`whatsapp template=${name} to=${masked} meta=accepted http=${res.status} id=${payload.messages?.[0]?.id ?? "-"}`);
+  } else {
+    console.warn(
+      `whatsapp template=${name} to=${masked} meta=rejected http=${res.status} code=${payload.error?.code ?? "-"} ` +
+        `message=${JSON.stringify(payload.error?.error_data?.details ?? payload.error?.message ?? "")}`,
+    );
+  }
+
   if (!res.ok) {
     const detail =
       payload.error?.error_data?.details ??

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { supabaseAdmin } from "./supabase.js";
+import { env } from "../config/env.js";
 
 /**
  * One-time passwords, stored in the database.
@@ -16,7 +17,9 @@ import { supabaseAdmin } from "./supabase.js";
  * orders, and a constant-time comparison of hashes costs nothing.
  */
 
-const TTL_MS = 1 * 60 * 1000; // 1 minute
+/** How long a code is valid: OTP_TTL_MINUTES (default 5; was a fixed 1 minute). */
+export const OTP_TTL_MS = env.OTP_TTL_MINUTES * 60 * 1000;
+const TTL_MS = OTP_TTL_MS;
 const MAX_ATTEMPTS = 5;
 
 /** Cryptographically-random 6-digit code (100000–999999). */

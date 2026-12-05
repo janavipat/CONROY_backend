@@ -16,7 +16,8 @@
     "backup-test-data": "tsx scripts/backup-test-data.ts",
     "clear-test-data": "tsx scripts/clear-test-data.ts",
     "clear-tracking-data": "tsx scripts/clear-tracking-data.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\""
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.4",

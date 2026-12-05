@@ -27,6 +27,10 @@ const EnvSchema = z.object({
   OTP_TEST_CODE: z.string().default("123456"),
   // Default country code applied to bare local numbers (India).
   OTP_DEFAULT_COUNTRY_CODE: z.string().default("+91"),
+  // Minutes a verification code stays valid. It was hard-coded to 1 minute,
+  // which production data shows is too short: a WhatsApp delivery plus
+  // switching apps and typing the code regularly takes longer than that.
+  OTP_TTL_MINUTES: z.coerce.number().int().min(1).max(15).default(5),
 
   // WhatsApp Cloud API (OTP via WhatsApp — no SMS, so no India DLT needed).
   // ACCESS_TOKEN is SECRET — server-side only. Free for ~1,000 conversations/mo.
