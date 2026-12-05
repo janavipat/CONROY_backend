@@ -71,14 +71,19 @@ test("production + SHIPROCKET_MODE=mock → starts, but mock booking is blocked 
   assert.match(ok.stderr, /SHIPROCKET_MODE=mock in production/);
 });
 
-test("SHIPPING_PROVIDER_DEFAULT unset/empty → Shiprocket for new shipments; explicit delhivery keeps Delhivery with dormant Shiprocket raising no alarm", () => {
+test("SHIPPING_PROVIDER_DEFAULT unset/empty → the launch default (Delhivery), Shiprocket dormant and quiet; shiprocket must be chosen explicitly", () => {
   for (const value of ["", "  "]) {
     const r = probe({ SHIPPING_PROVIDER_DEFAULT: value });
     assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.out.provider, "shiprocket");
+    assert.equal(r.out.provider, "delhivery");
   }
-  // Production, unset default, Shiprocket left in mock: starts, mock blocked, loud warning.
-  const prodMock = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: "", SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
+  // Production as launched: nothing set → Delhivery, no Shiprocket alarm.
+  const launch = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: "", SHIPROCKET_MODE: "", WHATSAPP_DELIVERY: "live" });
+  assert.equal(launch.code, 0, launch.stderr);
+  assert.equal(launch.out.provider, "delhivery");
+  assert.doesNotMatch(launch.stderr, /SHIPROCKET_MODE=mock in production/);
+  // Production, Shiprocket chosen but left in mock: starts, mock blocked, loud warning.
+  const prodMock = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: "shiprocket", SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
   assert.equal(prodMock.code, 0, prodMock.stderr);
   assert.equal(prodMock.out.provider, "shiprocket");
   assert.match(prodMock.stderr, /SHIPROCKET_MODE=mock in production/);

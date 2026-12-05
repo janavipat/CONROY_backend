@@ -154,10 +154,10 @@ Bare 10-digit numbers are normalised to E.164 using `OTP_DEFAULT_COUNTRY_CODE` (
 
 ## 📦 Shipping
 
-New orders ship through **Shiprocket** (the default, `SHIPPING_PROVIDER_DEFAULT`
-unset; mock mode by default — no network); existing **Delhivery** shipments stay
-with Delhivery (tracking, webhook, cancellation). `SHIPPING_PROVIDER_DEFAULT=delhivery`
-sends new orders to Delhivery as before. Flow,
+Two couriers side by side: **Shiprocket** (the target for new orders, selected
+with `SHIPPING_PROVIDER_DEFAULT=shiprocket`; mock mode by default — no network)
+and **Delhivery** (the launch default while Shiprocket is being configured, and
+for every existing Delhivery shipment: tracking, webhook, cancellation). Flow,
 safety switches, package rules, tracking, WhatsApp and go-live checklist:
 [`docs/SHIPPING.md`](docs/SHIPPING.md).
 

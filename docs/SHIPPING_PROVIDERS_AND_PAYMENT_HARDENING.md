@@ -167,7 +167,7 @@ Names only; values go in Vercel, never in Git.
 | `RAZORPAY_WEBHOOK_SECRET` | — | Razorpay webhook | Without it, every webhook call is rejected |
 | `PAYMENTS_ALLOW_DEMO_CHECKOUT` | `false` | — | Startup fails if `true` in production |
 | `OTP_MOCK` | (`true`) | — | **Ignored in production** (test mode never on) |
-| `SHIPPING_PROVIDER_DEFAULT` | `shiprocket` (dual-courier release; was `delhivery`) | — | Courier for new shipments |
+| `SHIPPING_PROVIDER_DEFAULT` | unset → `LAUNCH_DEFAULT_SHIPPING_PROVIDER` (`delhivery` at launch; target `shiprocket`) | — | Courier for new shipments |
 | `SHIPPING_DEFAULT_PACKAGE_CM` | `32x26x6` | — | **Confirm the real box** |
 | `SHIPPING_FALLBACK_ITEM_WEIGHT_G` | `650` | — | Existing behaviour |
 | `SHIPPING_FALLBACK_EMAIL` | — | Shiprocket | Billing email when the shopper gave none |

@@ -9,6 +9,13 @@ dotenv.config();
 dotenv.config({ path: ".env.local", override: true });
 
 /** Validates and exposes a typed, fail-fast view of the environment. */
+/**
+ * Courier for NEW shipments when SHIPPING_PROVIDER_DEFAULT is unset. The
+ * target is "shiprocket"; it stays "delhivery" until Shiprocket is operational
+ * in production (see SHIPPING_PROVIDER_DEFAULT below and docs/SHIPPING.md).
+ */
+export const LAUNCH_DEFAULT_SHIPPING_PROVIDER: "delhivery" | "shiprocket" = "delhivery";
+
 const EnvSchema = z.object({
   // Supabase is optional so the server can boot in OTP mock mode before keys
   // are configured. Catalog/orders/real-auth require these to be set.
@@ -161,13 +168,19 @@ const EnvSchema = z.object({
   ),
 
   // ─── Shipping ──────────────────────────────────────────────────────────
-  // The courier for NEW shipments: shiprocket (default, also when unset) or
-  // delhivery. An existing shipment is always handled by the courier recorded
-  // on its row (shipments.provider), whatever this says, so switching it never
-  // moves a shipment. A Shiprocket failure is never retried with Delhivery.
+  // The courier for NEW shipments: delhivery or shiprocket. An existing
+  // shipment is always handled by the courier recorded on its row
+  // (shipments.provider), whatever this says, so switching it never moves a
+  // shipment. A Shiprocket failure is never retried with Delhivery.
+  //
+  // When unset, LAUNCH_DEFAULT_SHIPPING_PROVIDER applies. It stays "delhivery"
+  // until Shiprocket can actually ship in production (Stage 2 migrations run,
+  // SHIPROCKET_* configured, every product's weight_g and SHIPPING_PACKAGING
+  // set). Then set SHIPPING_PROVIDER_DEFAULT=shiprocket in the deployment, or
+  // change LAUNCH_DEFAULT_SHIPPING_PROVIDER to "shiprocket" in one reviewed commit.
   SHIPPING_PROVIDER_DEFAULT: z.preprocess(
     (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim().toLowerCase() : v),
-    z.enum(["delhivery", "shiprocket"]).default("shiprocket"),
+    z.enum(["delhivery", "shiprocket"]).default(LAUNCH_DEFAULT_SHIPPING_PROVIDER),
   ),
   //
   // SHIPROCKET ONLY — CONROY's plastic-bag packaging, MEASURED (no defaults: a
@@ -189,7 +202,11 @@ const EnvSchema = z.object({
   // off  → every Shiprocket call fails safely.
   // In production, mock is refused for bookings (a fake AWB must never reach
   // a real customer) — set live (plus the booking switch) or off there.
-  SHIPROCKET_MODE: z.enum(["off", "mock", "live"]).default("mock"),
+  // Empty = unset (a blank deployment variable must not stop the server).
+  SHIPROCKET_MODE: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim().toLowerCase() : v),
+    z.enum(["off", "mock", "live"]).default("mock"),
+  ),
   SHIPROCKET_NONPROD_LIVE_APPROVED: z.enum(["true", "false"]).default("false"),
   // Second, independent switch for anything that creates/cancels a real
   // shipment. Read-only calls (tracking, serviceability) don't need it.

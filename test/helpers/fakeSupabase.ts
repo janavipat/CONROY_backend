@@ -7,8 +7,9 @@ import crypto from "node:crypto";
  * constraints) closely enough for race tests.
  *
  * Can emulate an un-migrated schema: columns listed in `missingColumns` make
- * writes fail with PostgREST's "column not found" error, and tables in
- * `missingTables` fail like a missing relation.
+ * writes fail with PostgREST's "column not found" error — and, as in
+ * PostgREST, selecting, filtering or ordering by one fails with Postgres's
+ * 42703 — and tables in `missingTables` fail like a missing relation.
  */
 
 type Row = Record<string, unknown>;
@@ -216,8 +217,12 @@ class Query implements PromiseLike<{ data: unknown; error: PgError | null }> {
   private max: number | null = null;
   private mode: "many" | "single" | "maybeSingle" = "many";
   private conflict: string[] | null = null;
+  /** Columns this query filters or orders by (for the un-migrated-schema emulation). */
+  private usedCols = new Set<string>();
 
   constructor(private db: FakeSupabase, private name: string) {}
+
+  private use(c: string) { this.usedCols.add(c.split("->")[0].trim()); }
 
   select(cols = "*") {
     if (this.op === "select") this.columns = cols;
@@ -236,27 +241,28 @@ class Query implements PromiseLike<{ data: unknown; error: PgError | null }> {
     this.conflict = opts?.onConflict?.split(",").map((s) => s.trim()) ?? ["id"];
     return this;
   }
-  eq(c: string, v: unknown) { this.filters.push(opFilter(c, "eq", v)); return this; }
-  neq(c: string, v: unknown) { this.filters.push(opFilter(c, "neq", v)); return this; }
-  in(c: string, v: unknown[]) { this.filters.push(opFilter(c, "in", v)); return this; }
-  is(c: string, v: unknown) { this.filters.push(opFilter(c, "is", v)); return this; }
-  lt(c: string, v: unknown) { this.filters.push(opFilter(c, "lt", v)); return this; }
-  lte(c: string, v: unknown) { this.filters.push(opFilter(c, "lte", v)); return this; }
-  gt(c: string, v: unknown) { this.filters.push(opFilter(c, "gt", v)); return this; }
-  gte(c: string, v: unknown) { this.filters.push(opFilter(c, "gte", v)); return this; }
-  filter(c: string, op: string, v: unknown) { this.filters.push(opFilter(c, op, v)); return this; }
+  eq(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "eq", v)); return this; }
+  neq(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "neq", v)); return this; }
+  in(c: string, v: unknown[]) { this.use(c); this.filters.push(opFilter(c, "in", v)); return this; }
+  is(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "is", v)); return this; }
+  lt(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "lt", v)); return this; }
+  lte(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "lte", v)); return this; }
+  gt(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "gt", v)); return this; }
+  gte(c: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, "gte", v)); return this; }
+  filter(c: string, op: string, v: unknown) { this.use(c); this.filters.push(opFilter(c, op, v)); return this; }
   match(obj: Row) { for (const [k, v] of Object.entries(obj)) this.eq(k, v); return this; }
-  not(c: string, op: string, v: unknown) { const f = opFilter(c, op, v); this.filters.push((r) => !f(r)); return this; }
+  not(c: string, op: string, v: unknown) { this.use(c); const f = opFilter(c, op, v); this.filters.push((r) => !f(r)); return this; }
   or(expr: string) {
     const parts = expr.split(",").map((p) => {
       const first = p.indexOf(".");
       const second = p.indexOf(".", first + 1);
+      this.use(p.slice(0, first));
       return opFilter(p.slice(0, first), p.slice(first + 1, second), parseScalar(p.slice(second + 1)));
     });
     this.filters.push((r) => parts.some((f) => f(r)));
     return this;
   }
-  order(col: string, opts?: { ascending?: boolean }) { this.orderBy = { col, asc: opts?.ascending !== false }; return this; }
+  order(col: string, opts?: { ascending?: boolean }) { this.use(col); this.orderBy = { col, asc: opts?.ascending !== false }; return this; }
   limit(n: number) { this.max = n; return this; }
   range(from: number, to: number) { this.max = to - from + 1; return this; }
   single() { this.mode = "single"; return this; }
@@ -304,6 +310,13 @@ class Query implements PromiseLike<{ data: unknown; error: PgError | null }> {
     const db = this.db;
     if (db.missingTables.has(this.name)) {
       return { data: null, error: { code: "PGRST205", message: `Could not find the table 'public.${this.name}' in the schema cache` } };
+    }
+    const missingCols = db.missingColumns.get(this.name);
+    if (missingCols?.size) {
+      // Top-level selected columns (embedded "alias:table(...)" parts aside).
+      const selected = this.columns.replace(/\w+:\w+\([^)]*\)|\w+\([^)]*\)/g, "").split(",").map((c) => c.trim().split(":").pop()!.trim()).filter((c) => c && c !== "*");
+      const bad = [...selected, ...this.usedCols].find((c) => missingCols.has(c));
+      if (bad) return { data: null, error: { code: "42703", message: `column ${this.name}.${bad} does not exist` } };
     }
     const table = db.table(this.name);
     const injected = db.takeFailure(this.name, this.op);

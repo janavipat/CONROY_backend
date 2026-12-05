@@ -2,9 +2,11 @@
 
 Two courier integrations, side by side:
 
-- **New shipments** use `SHIPPING_PROVIDER_DEFAULT` — `shiprocket` (the default,
-  also when unset) or `delhivery` (production's behaviour before this release;
-  the configuration rollback).
+- **New shipments** use `SHIPPING_PROVIDER_DEFAULT` — `shiprocket` (the target)
+  or `delhivery`. When unset, `LAUNCH_DEFAULT_SHIPPING_PROVIDER` in
+  `src/config/env.ts` applies — `delhivery` until Shiprocket can ship in
+  production (migrations run, `SHIPROCKET_*` set, every product's `weight_g` and
+  `SHIPPING_PACKAGING` set).
 - **An existing shipment** is always handled by the courier on its row
   (`shipments.provider`; missing/unknown = Delhivery) — booking retries,
   tracking, cancellation and webhooks — whatever the default says.
@@ -127,7 +129,17 @@ Supply and approve: `SHIPPING_PACKAGING` (bag weight, measured packed sizes), `p
 every product, the Shiprocket pickup-location nickname + PIN code, the API
 user, the webhook token, and whether HSN / GST rate should be sent. Then set
 `SHIPROCKET_MODE=live` and, only when ready to book real parcels,
-`SHIPROCKET_LIVE_BOOKING_ENABLED=true`. Shiprocket is the default for new
-orders: until it is configured, keep `SHIPPING_PROVIDER_DEFAULT=delhivery` in
-the deployment, or new orders wait with a "not configured" error. Switching
-between the two never strands a shipment (each stays with the courier on its row).
+`SHIPROCKET_LIVE_BOOKING_ENABLED=true`. Then select Shiprocket for new orders:
+`SHIPPING_PROVIDER_DEFAULT=shiprocket` in the deployment (or
+`LAUNCH_DEFAULT_SHIPPING_PROVIDER = "shiprocket"` in one reviewed commit).
+Switching between the two never strands a shipment (each stays with the
+courier on its row).
+
+**Database first.** This release's backend needs its migrations BEFORE it is
+deployed: without `payment_intents` (payments-hardening.sql) online payment
+fails closed. Production (probe of 2026-12-05) also lacks
+`whatsapp_notifications`, which shipping-v3.sql alters — so run the single
+ordered bundle `supabase/launch/2026-12-05-dual-courier-migrations.sql`
+(one transaction, idempotent, verified on a backup copy) in the Supabase SQL
+editor, after a fresh backup. `test/launch-defaults.test.ts` covers the
+release on production's un-migrated schema and with nothing configured.
