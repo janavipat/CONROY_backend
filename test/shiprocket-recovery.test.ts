@@ -66,8 +66,8 @@ const job = (orderId: string) => w.db.table("shipment_jobs").find((j) => j.order
 const noShiprocket = () => {
   // Nothing reaches Shiprocket's network and nothing is written there. The only
   // permitted call is bookShiprocket's read-only idempotency lookup on a retry
-  // (GET /v1/external/orders?search=), answered here by the in-process mock;
-  // with SHIPROCKET_MODE=off (production) there is no transport at all.
+  // (GET /v1/external/orders?search=), answered by the in-process mock (mock
+  // mode never touches the network); with SHIPROCKET_MODE=off there is no transport at all.
   const other = w.shiprocket.calls.filter((c) => !(c.method === "GET" && c.path === "/v1/external/orders"));
   assert.deepEqual(other, [], "no Shiprocket write or other call");
   assert.deepEqual(requestsTo(SHIPROCKET_HOST), [], "no network traffic to Shiprocket");
@@ -91,7 +91,7 @@ test("accident: the order is assigned to Shiprocket, refused before any call; af
   noShiprocket();
 });
 
-test("accident with SHIPROCKET_MODE=off (the production value): no Shiprocket transport at all, still recoverable", async () => {
+test("accident with SHIPROCKET_MODE=off: no Shiprocket transport at all, still recoverable", async () => {
   const m = env as unknown as { SHIPROCKET_MODE: string };
   const was = m.SHIPROCKET_MODE;
   m.SHIPROCKET_MODE = "off";
