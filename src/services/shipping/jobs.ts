@@ -128,7 +128,7 @@ async function processJob(jobId: string): Promise<void> {
 
   try {
     if (job.kind !== "create") return; // cancel/poll/reconcile: not built yet
-    const outcome = await createShipmentForOrder(job.order_id);
+    const outcome = await createShipmentForOrder(job.order_id, { trigger: "auto" });
     if (outcome.ok) {
       await completeJob(job.id);
     } else {

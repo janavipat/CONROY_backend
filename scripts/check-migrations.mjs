@@ -164,6 +164,14 @@ await expectError("v4: duplicate checkout_key rejected", `insert into public.ord
 await db.query(`insert into public.orders (email, subtotal, status) values ('a@b.in', 1, 'cod_pending'), ('a@b.in', 2, 'cod_pending')`)
   .then(() => ok("v4: many orders without a checkout_key still allowed"), (e) => bad("v4 null keys", e.message));
 
+{
+  const rc = await db.query(`select column_name, is_nullable, column_default from information_schema.columns where table_name = 'shipments' and column_name in ('recovered_from','recovered_at','recovered_by') order by 1`);
+  rc.rows.length === 3 && rc.rows.every((r) => r.is_nullable === "YES" && r.column_default === null)
+    ? ok("v4: recovery columns added (nullable, no default)")
+    : bad("v4 recovery columns", JSON.stringify(rc.rows));
+  const legacy = await db.query(`select recovered_from, recovered_at, recovered_by from public.shipments where waybill = 'DLV000001'`);
+  Object.values(legacy.rows[0] ?? { x: 1 }).every((v) => v === null) ? ok("v4: existing shipment has no recovery marker") : bad("v4 recovery legacy", JSON.stringify(legacy.rows));
+}
 const evDefault = await db.query(`select column_default from information_schema.columns where table_name = 'shipment_events' and column_name = 'provider'`);
 /delhivery/.test(evDefault.rows[0]?.column_default ?? "") ? ok("v4: shipment_events.provider default stays 'delhivery'") : bad("v4 events default", JSON.stringify(evDefault.rows));
 // A database that ran an earlier draft of v3/v4 (defaults 'shiprocket') is put back by re-running them.

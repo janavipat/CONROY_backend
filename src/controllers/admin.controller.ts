@@ -7,6 +7,7 @@ import { cancelOrderFlow } from "../services/orders/cancel.js";
 import { syncStockAlerts } from "../services/inventory/stockAlerts.js";
 import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
 import { defaultProviderName, providerForShipment, providerLabel, rowProviderName } from "../lib/shipping/registry.js";
+import { checkShiprocketRecovery } from "../services/shipping/recovery.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
@@ -391,7 +392,7 @@ async function withShipmentState(rows: Record<string, unknown>[]) {
  * registry dispatches it) — independent of the default for new shipments.
  * Shiprocket-only fields are null on a Delhivery shipment.
  */
-function shipmentView(s: Record<string, unknown> | undefined) {
+function shipmentView(s: Record<string, unknown> | undefined, order?: Record<string, unknown>) {
   if (!s) return null;
   const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
   const provider = rowProviderName(s);
@@ -423,6 +424,24 @@ function shipmentView(s: Record<string, unknown> | undefined) {
     lastTrackingStatus: (s.last_tracking_status as string) || null,
     lastError: (s.last_error as string) || null,
     createdAt: (s.created_at as string) || null,
+    /*
+     * The order was cancelled while the courier was booking it, and the
+     * courier issued a waybill anyway (createShipment.ts: stage
+     * "cancel_failed", no automatic cancel call). The parcel must be cancelled
+     * by hand in the courier's panel — shown prominently in the admin.
+     */
+    manualCancelRequired: s.stage === "cancel_failed" && Boolean(waybill || s.provider_order_id),
+    /*
+     * A Shiprocket shipment while Delhivery is the default (recovery.ts):
+     * whether an admin may move it to Delhivery, and why (not). Null otherwise.
+     */
+    recovery: (() => {
+      const check = checkShiprocketRecovery(s, order);
+      return check.stranded ? { eligible: check.eligible, reason: check.reason } : null;
+    })(),
+    /** Set once an admin moved this shipment from another courier (nothing was booked by the move). */
+    recoveredFrom: (s.recovered_from as string) || null,
+    recoveredAt: (s.recovered_at as string) || null,
   };
 }
 
@@ -474,7 +493,7 @@ function mapAdminOrder(
     // Synced = the order exists at the courier: an AWB, or (CONROY's
     // order-only flow) a Shiprocket order record awaiting courier assignment.
     shipmentSynced: Boolean(shipment?.waybill) || Boolean(shipment?.provider_order_id && shipment?.stage === "order_created"),
-    shipment: shipmentView(shipment),
+    shipment: shipmentView(shipment, o),
     /*
      * The courier NEW shipments are booked with (SHIPPING_PROVIDER_DEFAULT).
      * An order that already has a shipment keeps the courier on its row

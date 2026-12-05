@@ -14,6 +14,8 @@ import {
   requestPickupAction,
   regenerateLabelAction,
   generateManifestAction,
+  listShipmentRecoveryAction,
+  recoverShipmentToDelhiveryAction,
 } from "../controllers/shipping.controller.js";
 import { runShipmentJobs } from "../controllers/jobs.controller.js";
 import { courierEventsWebhook, delhiveryWebhook } from "../controllers/webhooks.controller.js";
@@ -309,6 +311,8 @@ router.get("/admin/orders/:id/notifications", asyncHandler(orderWhatsappLog));
 router.get("/admin/orders/:orderId/shipment", asyncHandler(getShipmentForOrder));
 router.get("/admin/orders/:orderId/shipment/track", asyncHandler(trackShipmentForOrder));
 router.get("/admin/shipping/serviceability", asyncHandler(checkServiceabilityAction));
+router.get("/admin/shipping/recovery", asyncHandler(listShipmentRecoveryAction));
+router.post("/admin/orders/:orderId/shipment/recover-to-delhivery", asyncHandler(recoverShipmentToDelhiveryAction));
 router.post("/admin/orders/:orderId/shipment/pickup", asyncHandler(requestPickupAction));
 router.post("/admin/orders/:orderId/shipment/label", asyncHandler(regenerateLabelAction));
 router.post("/admin/orders/:orderId/shipment/manifest", asyncHandler(generateManifestAction));

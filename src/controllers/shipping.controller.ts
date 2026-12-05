@@ -8,6 +8,7 @@ import { activeProvider, defaultProviderName, providerForShipment, providerLabel
 import { isNotApplicable } from "../lib/shipping/providers/delhivery/index.js";
 import { buildPackage } from "../lib/shipping/package.js";
 import { writeWithOptionalColumns } from "../lib/dbCompat.js";
+import { listStrandedShiprocketShipments, recoverShipmentToDelhivery } from "../services/shipping/recovery.js";
 
 const createShipmentBody = z
   .object({
@@ -26,7 +27,7 @@ const createShipmentBody = z
 export async function createShipmentAction(req: Request, res: Response) {
   const { orderId } = req.params;
   const body = createShipmentBody.parse(req.body ?? {});
-  const result = await createShipmentForOrder(orderId, body);
+  const result = await createShipmentForOrder(orderId, { ...body, trigger: "admin" });
   res.status(result.ok ? 200 : 422).json({
     ok: result.ok,
     message: result.message,
@@ -198,4 +199,24 @@ export async function checkServiceabilityAction(req: Request, res: Response) {
  */
 export async function drainShipmentJobs(_req: Request, res: Response) {
   res.json({ ok: true, ...(await runMaintenancePass()) });
+}
+
+/**
+ * GET /api/admin/shipping/recovery — orders whose shipment is assigned to
+ * Shiprocket while Delhivery is the default (e.g. after Shiprocket was the
+ * default by mistake), each with whether it can be moved. Read-only; no
+ * courier is contacted.
+ */
+export async function listShipmentRecoveryAction(_req: Request, res: Response) {
+  res.json({ ok: true, data: await listStrandedShiprocketShipments() });
+}
+
+/**
+ * POST /api/admin/orders/:orderId/shipment/recover-to-delhivery — explicit
+ * admin action: moves a stranded Shiprocket row that was never sent to
+ * Shiprocket over to Delhivery. Books nothing and contacts no courier.
+ */
+export async function recoverShipmentToDelhiveryAction(req: Request, res: Response) {
+  const result = await recoverShipmentToDelhivery(req.params.orderId, "admin");
+  res.json({ ok: true, message: result.message, data: null });
 }

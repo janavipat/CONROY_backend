@@ -24,3 +24,12 @@ create unique index if not exists orders_checkout_key_uq
 -- its events are Delhivery's. Re-asserted so a database that ran an earlier
 -- draft of this file (default 'shiprocket') is put back.
 alter table public.shipment_events alter column provider set default 'delhivery';
+
+-- Courier recovery (services/shipping/recovery.ts): set only when an admin
+-- moves a shipment that was assigned to Shiprocket (while it was the default)
+-- but never sent to Shiprocket, over to Delhivery. Such a row is booked only
+-- by the admin's explicit "Send to Delhivery", never automatically. NULL for
+-- every existing row; nothing else reads or writes them.
+alter table public.shipments add column if not exists recovered_from text;
+alter table public.shipments add column if not exists recovered_at   timestamptz;
+alter table public.shipments add column if not exists recovered_by   text;

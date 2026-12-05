@@ -83,6 +83,7 @@ interface ShipmentRow {
   provider_order_id?: string | null;
   provider_shipment_id?: string | null;
   create_response?: unknown;
+  recovered_from?: string | null;
 }
 
 async function updateShipment(id: string, patch: Record<string, unknown>): Promise<void> {
@@ -148,6 +149,13 @@ export interface CreateShipmentOptions {
    * row is retried with Delhivery, exactly as production does.
    */
   confirmNoDelhiveryBooking?: boolean;
+  /**
+   * Who is asking: "admin" (the admin panel's button) or "auto" (the job
+   * worker — checkout's immediate attempt, the cron, the drain). Default
+   * "auto". A row recovered from Shiprocket (recovery.ts) is only ever booked
+   * by "admin".
+   */
+  trigger?: "admin" | "auto";
 }
 
 /** "waybill" was production's (Delhivery) wording; Shiprocket messages say AWB. */
@@ -218,6 +226,17 @@ export async function createShipmentForOrder(orderId: string, opts: CreateShipme
   // Idempotency layer 1 (DB): a shipment row already exists for this order.
   const { data: existing } = await supabaseAdmin.from("shipments").select("*").eq("order_id", orderId).maybeSingle();
   if (existing?.waybill) return alreadyShipped(existing.waybill as string, rowProviderName(existing));
+
+  // Moved from Shiprocket to Delhivery by an admin (recovery.ts): never booked
+  // automatically — only the admin's explicit "Send to Delhivery".
+  if (existing?.recovered_from && (opts.trigger ?? "auto") !== "admin") {
+    return {
+      ok: false,
+      classification: "permanent",
+      provider: rowProviderName(existing),
+      message: `This order was moved from ${String(existing.recovered_from)} by an admin and is booked only from the admin panel (“Send to Delhivery”). No automatic booking.`,
+    };
+  }
 
   // Order-only mode: the Shiprocket order already exists — never a second one.
   // (With booking enabled the row is resumed instead: AWB from this order.)
@@ -499,7 +518,8 @@ async function bookShiprocket(order: Record<string, unknown>, row: ShipmentRow, 
       stage: "failed",
       booking_started_at: null,
       provider: "shiprocket",
-      create_response: { error: message },
+      // PRE_FLIGHT: stopped before any Shiprocket call (recovery.ts relies on it).
+      create_response: { error: message, code: "PRE_FLIGHT" },
       last_error: message.slice(0, 1000),
     });
     return { ok: false, classification: "permanent", provider: "shiprocket", message };
@@ -571,7 +591,10 @@ async function bookShiprocket(order: Record<string, unknown>, row: ShipmentRow, 
       status: "failed",
       provider: "shiprocket",
       ...packageColumns(pkg),
-      create_response: result.raw ?? { error: message },
+      // The adapter's error code is kept: recovery.ts tells a refusal made
+      // before any Shiprocket call (BOOKING_DISABLED, INVALID_ORDER) from an
+      // outcome that may have reached Shiprocket.
+      create_response: result.raw ?? { error: message, code: result.error?.code ?? null },
       // Keep partial progress so the retry resumes instead of re-creating.
       ...(result.providerOrderId ? { provider_order_id: result.providerOrderId, provider_shipment_id: result.providerShipmentId } : {}),
       stage: result.stage ?? "failed",
