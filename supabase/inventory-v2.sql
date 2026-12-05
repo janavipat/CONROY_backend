@@ -1,10 +1,9 @@
 -- ============================================================================
--- CONROY — inventory v2: stock reservation, exactly-once release, and a
--- one-time initial stock for products that never had stock set
+-- CONROY — inventory v2: stock reservation and exactly-once release
+-- (functions and columns only; existing stock values are never written)
 --
 -- Run AFTER schema.sql, inventory.sql, payments-hardening.sql. Re-runnable:
--- every statement is "if not exists" / "create or replace", and the one-time
--- data step is recorded in data_migrations so it never runs twice.
+-- every statement is "if not exists" / "create or replace".
 -- ============================================================================
 
 -- ── order ↔ stock bookkeeping ───────────────────────────────────────────────
@@ -21,45 +20,10 @@ begin
   end if;
 end $$;
 
--- ── one-time data steps ─────────────────────────────────────────────────────
-create table if not exists public.data_migrations (
-  id         text primary key,
-  applied_at timestamptz not null default now(),
-  detail     jsonb
-);
-alter table public.data_migrations enable row level security;
-
--- Initial stock: 50 for every product whose stock was never set.
---
--- products.stock is NOT NULL DEFAULT 0, and nothing ever decremented stock
--- before this migration, so 0 means "never set" (products were deliberately
--- added with 0 rather than a guessed figure). Every value > 0 is preserved.
--- Runs ONCE: recorded in data_migrations; later runs, restarts and deploys
--- never reset stock again, even for a product that later sells out to 0.
--- ⚠️ Review the list first (pre-check below) — a product an admin set to 0
--- on purpose would also be raised to 50.
---
--- Pre-check (read-only):
---   select handle, title, stock from public.products where coalesce(stock, 0) = 0 order by handle;
-do $$
-declare
-  v_updated integer := 0;
-  v_kept    integer := 0;
-  v_handles jsonb;
-begin
-  if exists (select 1 from public.data_migrations where id = 'initial-stock-50') then
-    return;
-  end if;
-
-  select coalesce(jsonb_agg(handle order by handle), '[]'::jsonb) into v_handles
-    from public.products where coalesce(stock, 0) = 0;
-  update public.products set stock = 50 where coalesce(stock, 0) = 0;
-  get diagnostics v_updated = row_count;
-  select count(*) into v_kept from public.products where stock > 0 and not (v_handles ? handle);
-
-  insert into public.data_migrations (id, detail)
-  values ('initial-stock-50', jsonb_build_object('set_to_50', v_updated, 'already_had_stock', v_kept, 'handles', v_handles));
-end $$;
+-- Stock is NOT initialised or changed by this migration. Stage 2 deploys with
+-- stock enforcement off (INVENTORY_ENFORCEMENT=off): nothing reserves,
+-- decrements or resets products.stock. Verified figures are entered by an
+-- admin, with approval, before enforcement is ever switched on.
 
 -- ── reserve: take an order's units out of stock, all-or-nothing ─────────────
 -- Returns {"ok":true} or {"ok":false,"shortfall":[{handle,requested,available}]}.

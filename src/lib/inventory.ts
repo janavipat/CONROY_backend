@@ -1,3 +1,4 @@
+import { env } from "../config/env.js";
 import { supabaseAdmin } from "./supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { syncStockAlerts } from "../services/inventory/stockAlerts.js";
@@ -23,7 +24,18 @@ async function syncAlertsForOrder(orderId: string): Promise<void> {
  *    nothing more).
  *
  * Stock is per product (products.stock), not per size.
+ *
+ * All of this is switched by INVENTORY_ENFORCEMENT (default "off"). Off: the
+ * availability check passes and nothing is reserved, so no order is refused
+ * or held and no order writes products.stock. Release still runs on cancel,
+ * but only gives back units an order actually had reserved — an order placed
+ * while enforcement was off has none, so it changes nothing.
  */
+
+/** True when stock is enforced (INVENTORY_ENFORCEMENT=on). */
+export function inventoryEnforced(): boolean {
+  return env.INVENTORY_ENFORCEMENT === "on";
+}
 
 export interface StockShortfall {
   handle: string;
@@ -45,6 +57,7 @@ function missingFunction(error: { code?: string; message?: string } | null): boo
  * saved or charged). The reservation at confirmation is what guarantees it.
  */
 export async function assertAvailable(lines: { product_handle: string; title: string; quantity: number }[]): Promise<void> {
+  if (!inventoryEnforced()) return;
   const wanted = new Map<string, { title: string; qty: number }>();
   for (const l of lines) {
     const w = wanted.get(l.product_handle) ?? { title: l.title, qty: 0 };
@@ -68,6 +81,9 @@ export async function assertAvailable(lines: { product_handle: string; title: st
 
 /** Takes the order's units out of stock, all-or-nothing. Idempotent per order. */
 export async function reserveOrderStock(orderId: string): Promise<ReserveResult> {
+  // Enforcement off: stock isn't managed — never refuse or hold an order on
+  // it, and never touch products.stock.
+  if (!inventoryEnforced()) return { ok: true, unmanaged: true };
   const { data, error } = await supabaseAdmin.rpc("reserve_order_stock", { p_order_id: orderId });
   if (error) {
     if (missingFunction(error)) {

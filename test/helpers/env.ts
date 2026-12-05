@@ -50,6 +50,9 @@ const fakes: Record<string, string> = {
   // default (unset → Delhivery) is covered by delhivery-equivalence.test.ts,
   // which clears this (env-delhivery-default.ts).
   SHIPPING_PROVIDER_DEFAULT: "shiprocket",
+  // The stock suites were written with enforcement on. Production default
+  // (unset → off) is covered by inventory-off-default.test.ts.
+  INVENTORY_ENFORCEMENT: "on",
   // Delhivery: fake values, a stubbed host (test/helpers/net.ts blocks every
   // real one). Never production's credentials.
   DELHIVERY_API_URL: "https://delhivery-api.test",

@@ -150,6 +150,16 @@ const EnvSchema = z.object({
   // /api/webhooks/delhivery/<this value>.
   DELHIVERY_WEBHOOK_TOKEN: z.string().default(""),
 
+  // Stock enforcement (inventory-v2.sql). "off" (default): no availability
+  // check, no reservation, an order is never refused or held for stock, and
+  // orders never decrement products.stock. "on": checkout refuses carts over
+  // stock and confirmed orders reserve their units atomically. Switch on only
+  // once every product's stock has been verified, and with approval.
+  INVENTORY_ENFORCEMENT: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim().toLowerCase() : v),
+    z.enum(["off", "on"]).default("off"),
+  ),
+
   // ─── Shipping ──────────────────────────────────────────────────────────
   // The courier for NEW shipments: delhivery (default — production's courier,
   // behaviour unchanged) or shiprocket. An existing shipment is always handled

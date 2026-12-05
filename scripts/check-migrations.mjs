@@ -181,7 +181,7 @@ await db.exec(fs.readFileSync(path.join(REPO, "cancel-order.sql"), "utf8").repla
 await db.query(`update public.orders set fulfillment_status = 'Manifested' where id = '44444444-4444-4444-4444-444444444444'`)
   .then(() => ok("cancel-order.sql re-run keeps 'Manifested' allowed"), (e) => bad("cancel-order re-run", e.message));
 
-// 11. inventory-v2.sql: one-time initial stock, reserve/release.
+// 11. inventory-v2.sql: never writes stock; reserve/release functions.
 await db.exec(`
   insert into public.products (id, handle, title, color, fit, price, currency, sizes, stock) values
     ('p-zero', 'p-zero', 'Never stocked', 'x', 'x', 1000, 'INR', '{32}', 0),
@@ -196,15 +196,11 @@ for (const run of [1, 2]) {
   }
 }
 const stocks = Object.fromEntries((await db.query(`select handle, stock from public.products where handle in ('p-zero','p-stock')`)).rows.map((r) => [r.handle, r.stock]));
-stocks["p-zero"] === 50 && stocks["p-stock"] === 7 ? ok("inventory: stock 0 → 50, existing stock (7) preserved") : bad("inventory init", JSON.stringify(stocks));
-const mig = (await db.query(`select detail from public.data_migrations where id = 'initial-stock-50'`)).rows;
-mig.length === 1 ? ok(`inventory: one-time step recorded once (${JSON.stringify(mig[0].detail).slice(0, 120)})`) : bad("inventory record", JSON.stringify(mig));
-// A product that sells out to 0 later is NOT reset by a re-run.
-await db.query(`update public.products set stock = 0 where handle = 'p-zero'`);
-await db.exec(fs.readFileSync(path.join(REPO, "inventory-v2.sql"), "utf8"));
-(await db.query(`select stock from public.products where handle = 'p-zero'`)).rows[0].stock === 0
-  ? ok("inventory: re-run never resets stock again (sold-out 0 stays 0)")
-  : bad("inventory re-run reset stock");
+stocks["p-zero"] === 0 && stocks["p-stock"] === 7
+  ? ok("inventory: migration writes no stock (0 stays 0, 7 stays 7)")
+  : bad("inventory migration changed stock", JSON.stringify(stocks));
+const dm = (await db.query(`select to_regclass('public.data_migrations') as t`)).rows[0].t;
+dm === null ? ok("inventory: no stock-initialisation step (no data_migrations table)") : bad("inventory init step present", String(dm));
 await db.query(`update public.products set stock = 3 where handle = 'p-zero'`);
 const ord = (await db.query(`insert into public.orders (email, subtotal, status) values ('a@b.in', 2000, 'cod_pending') returning id`)).rows[0].id;
 await db.query(`insert into public.order_items (order_id, product_handle, title, size, fit, price, quantity) values ($1,'p-zero','x','32','x',1000,2), ($1,'p-stock','x','32','x',1000,1)`, [ord]);
