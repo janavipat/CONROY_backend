@@ -60,6 +60,8 @@ test("a Delhivery order stays fully readable in admin (list + detail + history)"
   const list = await api(server.url, "GET", "/admin/orders", { headers: admin });
   assert.equal(list.body.data[0].waybill, "DLV0000123");
   assert.equal(list.body.data[0].shipment.provider, "delhivery");
+  assert.equal(list.body.data[0].defaultProvider, "shiprocket", "new shipments: Shiprocket");
+  assert.equal(detail.body.data.defaultProviderLabel, "Shiprocket");
   assert.equal(outbound.length, 0, "no network for history");
 });
 

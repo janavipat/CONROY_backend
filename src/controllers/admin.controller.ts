@@ -6,7 +6,7 @@ import { uploadProductImage } from "../lib/storage.js";
 import { cancelOrderFlow } from "../services/orders/cancel.js";
 import { syncStockAlerts } from "../services/inventory/stockAlerts.js";
 import { stopShipmentsForOrder, markShipmentsCancelled, clearCancelRequests } from "../lib/shipping/stopShipments.js";
-import { providerForShipment, providerLabel } from "../lib/shipping/registry.js";
+import { defaultProviderName, providerForShipment, providerLabel, rowProviderName } from "../lib/shipping/registry.js";
 import { retireCreateJob } from "../services/shipping/jobs.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { notifyOrderEvent } from "../lib/orderNotifications.js";
@@ -386,14 +386,15 @@ async function withShipmentState(rows: Record<string, unknown>[]) {
 }
 
 /**
- * The shipment as the admin panel shows it. Every booking detail Shiprocket
- * returned is here; historical Delhivery shipments keep their stored record
- * (provider "delhivery") and a plain tracking-page link.
+ * The shipment as the admin panel shows it. `provider` is the courier that
+ * actually holds THIS shipment (its row; missing/unknown → Delhivery, as the
+ * registry dispatches it) — independent of the default for new shipments.
+ * Shiprocket-only fields are null on a Delhivery shipment.
  */
 function shipmentView(s: Record<string, unknown> | undefined) {
   if (!s) return null;
   const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
-  const provider = (s.provider as string) || "delhivery";
+  const provider = rowProviderName(s);
   const waybill = (s.waybill as string) || null;
   return {
     provider,
@@ -474,6 +475,13 @@ function mapAdminOrder(
     // order-only flow) a Shiprocket order record awaiting courier assignment.
     shipmentSynced: Boolean(shipment?.waybill) || Boolean(shipment?.provider_order_id && shipment?.stage === "order_created"),
     shipment: shipmentView(shipment),
+    /*
+     * The courier NEW shipments are booked with (SHIPPING_PROVIDER_DEFAULT).
+     * An order that already has a shipment keeps the courier on its row
+     * (shipment.provider) — the two can differ after a switch.
+     */
+    defaultProvider: defaultProviderName(),
+    defaultProviderLabel: providerLabel(defaultProviderName()),
     /** Set while the order sits in Deleted Orders; null once restored. */
     deletedAt: (o.deleted_at as string) || null,
     deletedBy: (o.deleted_by as string) || null,

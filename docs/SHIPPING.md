@@ -58,12 +58,14 @@ never reach a real customer.
 
 ## Package weight and dimensions (Shiprocket only)
 
-Never guessed (Delhivery keeps production's 650 g-per-unit fallback). The parcel weight is the sum of every unit's `products.weight_g`
-plus the chosen box's own weight; its dimensions are that box's outer size.
-Boxes are configured in `SHIPPING_PACKAGES` (JSON) — the smallest box whose
-`maxUnits` holds the order is used. Missing product weights, no configured
-boxes, or no box big enough all stop the booking with an error naming what is
-missing (`shipments.last_error`, visible in the admin panel).
+Never guessed (Delhivery keeps production's 650 g-per-unit fallback and sends
+no dimensions). CONROY packs one plastic bag per item. The parcel weight is the
+sum of every unit's `products.weight_g` plus one empty bag's weight per unit;
+its dimensions are the MEASURED packed size for that number of bags. Both come
+from `SHIPPING_PACKAGING` (JSON: `bagWeightG` and `parcels` for 1, 2, 3 bags).
+Missing product weights, no packaging configured, or more bags than a measured
+size exists for all stop the booking with an error naming what is missing
+(`shipments.last_error`, visible in the admin panel).
 
 ## Tracking and WhatsApp
 
@@ -106,7 +108,7 @@ npm run check:migrations # SQL migrations on a throwaway PostgreSQL (PGlite)
 
 ## Before going live
 
-Supply and approve: `SHIPPING_PACKAGES` (real boxes), `products.weight_g` for
+Supply and approve: `SHIPPING_PACKAGING` (bag weight, measured packed sizes), `products.weight_g` for
 every product, the Shiprocket pickup-location nickname + PIN code, the API
 user, the webhook token, and whether HSN / GST rate should be sent. Then set
 `SHIPROCKET_MODE=live` and, only when ready to book real parcels,
