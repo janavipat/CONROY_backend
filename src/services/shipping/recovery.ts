@@ -110,12 +110,29 @@ export async function listStrandedShiprocketShipments() {
   return { defaultProvider: "delhivery" as const, items };
 }
 
+export const RECOVERY_REASON_MAX = 500;
+
+/**
+ * The admin's reason for a recovery: required, trimmed, at most
+ * RECOVERY_REASON_MAX characters. Throws 400 otherwise. Enforced here, not
+ * only in the admin panel.
+ */
+export function validateRecoveryReason(input: unknown): string {
+  if (typeof input !== "string") throw new ApiError(400, "A reason is required to move this shipment to Delhivery.");
+  const reason = input.trim();
+  if (!reason) throw new ApiError(400, "A reason is required to move this shipment to Delhivery.");
+  if (reason.length > RECOVERY_REASON_MAX) throw new ApiError(400, `The reason is too long (at most ${RECOVERY_REASON_MAX} characters).`);
+  return reason;
+}
+
 /**
  * Moves one eligible stranded row to Delhivery. Books NOTHING and calls no
  * courier. Every condition is re-checked here and again in the UPDATE itself,
- * so a concurrent booking or webhook can't slip in between.
+ * so a concurrent booking or webhook can't slip in between. Records who, when,
+ * the admin's reason and the eligibility explanation at that moment.
  */
-export async function recoverShipmentToDelhivery(orderId: string, actor: string): Promise<{ message: string }> {
+export async function recoverShipmentToDelhivery(orderId: string, actor: string, reasonInput: unknown): Promise<{ message: string }> {
+  const reason = validateRecoveryReason(reasonInput);
   if (defaultProviderName() !== "delhivery") {
     throw new ApiError(409, "Shiprocket is the default courier — there is nothing to recover.");
   }
@@ -143,6 +160,8 @@ export async function recoverShipmentToDelhivery(orderId: string, actor: string)
       recovered_from: "shiprocket",
       recovered_at: now,
       recovered_by: actor,
+      recovered_reason: reason,
+      recovered_eligibility_reason: check.reason,
       updated_at: now,
     })
     .eq("id", row.id as string)
@@ -169,6 +188,6 @@ export async function recoverShipmentToDelhivery(orderId: string, actor: string)
       .eq("state", "queued");
   }
 
-  console.log(`shipment recovery: order ${orderId} moved shiprocket -> delhivery by ${actor}; nothing booked`);
+  console.log(`shipment recovery: order ${orderId} moved shiprocket -> delhivery by ${actor} at ${now}; nothing booked; reason: ${JSON.stringify(reason)}`);
   return { message: "Moved to Delhivery. Nothing was booked — press “Send to Delhivery” when you are ready to ship it." };
 }

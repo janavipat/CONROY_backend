@@ -73,7 +73,9 @@ const noShiprocket = () => {
   assert.deepEqual(requestsTo(SHIPROCKET_HOST), [], "no network traffic to Shiprocket");
   assert.deepEqual(blocked, []);
 };
-const recover = (orderId: string) => api(server.url, "POST", `/admin/orders/${orderId}/shipment/recover-to-delhivery`, { headers: admin });
+const REASON = "Default was switched to Shiprocket by mistake on 5 Dec; customer is waiting.";
+const recover = (orderId: string, body: unknown = { reason: REASON }) =>
+  api(server.url, "POST", `/admin/orders/${orderId}/shipment/recover-to-delhivery`, { headers: admin, body });
 
 test("accident: the order is assigned to Shiprocket, refused before any call; after the revert it is never sent to Delhivery automatically", async () => {
   const id = await orderDuringAccident();
@@ -112,6 +114,48 @@ test("accident with SHIPROCKET_MODE=off: no Shiprocket transport at all, still r
   }
 });
 
+test("reason is validated by the backend: missing, empty, blank, non-text or too long → 400, nothing changed; a valid reason is stored trimmed", async () => {
+  const id = await orderDuringAccident();
+  const before = JSON.stringify(shipment(id));
+  const jobBefore = JSON.stringify(job(id));
+  const noBody = await api(server.url, "POST", `/admin/orders/${id}/shipment/recover-to-delhivery`, { headers: admin });
+  assert.equal(noBody.status, 400, `no body: ${JSON.stringify(noBody.body)}`);
+  assert.equal(JSON.stringify(shipment(id)), before, "no body: row unchanged");
+  const bad: [string, unknown][] = [
+    ["missing reason", {}],
+    ["null", { reason: null }],
+    ["empty", { reason: "" }],
+    ["blank", { reason: "   \n\t " }],
+    ["not text", { reason: 42 }],
+    ["array", { reason: ["moved"] }],
+    ["too long", { reason: "x".repeat(501) }],
+  ];
+  for (const [name, body] of bad) {
+    const r = await recover(id, body);
+    assert.equal(r.status, 400, `${name}: ${JSON.stringify(r.body)}`);
+    assert.match(r.body.error, /reason/i, name);
+    assert.equal(JSON.stringify(shipment(id)), before, `${name}: row unchanged`);
+  }
+  assert.equal(JSON.stringify(job(id)), jobBefore, "the retry job is untouched by refused attempts");
+
+  // Exactly 500 characters is accepted, and surrounding whitespace is trimmed.
+  const ok = await recover(id, { reason: `  ${"r".repeat(500)}  ` });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(shipment(id).recovered_reason, "r".repeat(500));
+  assert.equal(shipment(id).provider, "delhivery");
+  assert.deepEqual(dl.requests(), [], "no courier call");
+  noShiprocket();
+});
+
+test("a missing reason is refused even for an ineligible order (validated first), and an ineligible order stays 409 with a reason", async () => {
+  const o = w.seedOrder();
+  w.db.seed("shipments", [{ order_id: o.id, ref_no: o.id, provider: "shiprocket", status: "failed", stage: "order_created", provider_order_id: "7009" }]);
+  assert.equal((await recover(o.id as string, {})).status, 400);
+  assert.equal((await recover(o.id as string)).status, 409);
+  assert.equal(shipment(o.id as string).provider, "shiprocket");
+  assert.equal(shipment(o.id as string).recovered_reason ?? null, null);
+});
+
 test("identify: the admin list and the order view flag the stranded order as recoverable", async () => {
   const id = await orderDuringAccident();
   const list = await api(server.url, "GET", "/admin/shipping/recovery", { headers: admin });
@@ -129,6 +173,8 @@ test("identify: the admin list and the order view flag the stranded order as rec
 
 test("recover: explicit admin action moves it to Delhivery and books NOTHING; only the admin's Send to Delhivery books it, once", async () => {
   const id = await orderDuringAccident();
+  // A pending automatic retry (as after a transient refusal): the move must retire it.
+  Object.assign(job(id)!, { state: "queued", next_run_at: new Date(Date.now() + 3600_000).toISOString() });
   const r = await recover(id);
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.match(r.body.message, /Nothing was booked/);
@@ -137,7 +183,15 @@ test("recover: explicit admin action moves it to Delhivery and books NOTHING; on
   assert.equal(s.recovered_from, "shiprocket");
   assert.equal(s.recovered_by, "admin");
   assert.ok(s.recovered_at);
+  assert.equal(s.recovered_reason, REASON);
+  assert.match(String(s.recovered_eligibility_reason), /never sent to Shiprocket/);
   assert.equal(s.waybill ?? null, null);
+  const view = (await api(server.url, "GET", `/admin/orders/${id}`, { headers: admin })).body.data.shipment;
+  assert.equal(view.recoveredFrom, "shiprocket");
+  assert.equal(view.recoveredBy, "admin");
+  assert.equal(view.recoveredReason, REASON);
+  assert.match(view.recoveredEligibilityReason, /never sent to Shiprocket/);
+  assert.equal(view.recoveredAt, s.recovered_at);
   assert.equal(job(id)?.state, "dead", "the automatic retry is retired");
   assert.deepEqual(dl.requests(), [], "the move itself calls no courier");
 

@@ -442,6 +442,9 @@ function shipmentView(s: Record<string, unknown> | undefined, order?: Record<str
     /** Set once an admin moved this shipment from another courier (nothing was booked by the move). */
     recoveredFrom: (s.recovered_from as string) || null,
     recoveredAt: (s.recovered_at as string) || null,
+    recoveredBy: (s.recovered_by as string) || null,
+    recoveredReason: (s.recovered_reason as string) || null,
+    recoveredEligibilityReason: (s.recovered_eligibility_reason as string) || null,
   };
 }
 

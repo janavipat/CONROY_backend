@@ -217,6 +217,8 @@ export async function listShipmentRecoveryAction(_req: Request, res: Response) {
  * Shiprocket over to Delhivery. Books nothing and contacts no courier.
  */
 export async function recoverShipmentToDelhiveryAction(req: Request, res: Response) {
-  const result = await recoverShipmentToDelhivery(req.params.orderId, "admin");
+  // body.reason is required and validated by the service (400 when missing,
+  // blank or too long), independent of the admin panel's own check.
+  const result = await recoverShipmentToDelhivery(req.params.orderId, "admin", (req.body as { reason?: unknown } | undefined)?.reason);
   res.json({ ok: true, message: result.message, data: null });
 }

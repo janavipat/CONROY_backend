@@ -33,3 +33,7 @@ alter table public.shipment_events alter column provider set default 'delhivery'
 alter table public.shipments add column if not exists recovered_from text;
 alter table public.shipments add column if not exists recovered_at   timestamptz;
 alter table public.shipments add column if not exists recovered_by   text;
+-- Why the admin moved it (required, typed in the confirmation dialog), and the
+-- eligibility check's own explanation at the moment of the move.
+alter table public.shipments add column if not exists recovered_reason             text;
+alter table public.shipments add column if not exists recovered_eligibility_reason text;
