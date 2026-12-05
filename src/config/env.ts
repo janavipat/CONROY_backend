@@ -137,14 +137,34 @@ const EnvSchema = z.object({
   // hit by anyone else.
   CRON_SECRET: z.string().default(""),
 
+  // Delhivery (courier). Set only in .env.local (local dev) and the Vercel
+  // dashboard (production) — never in the committed .env. Unset → shipment
+  // creation is disabled; nothing else in the app depends on these.
+  DELHIVERY_API_URL: z.string().default(""),
+  DELHIVERY_API_TOKEN: z.string().default(""),
+  DELHIVERY_CLIENT_NAME: z.string().default(""),
+  DELHIVERY_PICKUP_LOCATION: z.string().default(""),
+  // This Delhivery account has no shared-secret webhook signature available —
+  // the long random path segment IS the secret (spec's own fallback: "treat
+  // a long random path token as the minimum"). The webhook URL is
+  // /api/webhooks/delhivery/<this value>.
+  DELHIVERY_WEBHOOK_TOKEN: z.string().default(""),
+
   // ─── Shipping ──────────────────────────────────────────────────────────
-  // Shiprocket is the only courier integration. Delhivery's API integration
-  // has been retired; shipments booked with it before the switch keep their
-  // rows (provider = 'delhivery') and stay readable, nothing calls its API.
+  // The courier for NEW shipments: delhivery (default — production's courier,
+  // behaviour unchanged) or shiprocket. An existing shipment is always handled
+  // by the courier recorded on its row (shipments.provider), whatever this
+  // says, so switching it never strands a shipment. Empty = unset = delhivery.
+  SHIPPING_PROVIDER_DEFAULT: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim() : v),
+    z.enum(["delhivery", "shiprocket"]).default("delhivery"),
+  ),
   //
-  // CONROY's plastic-bag packaging, MEASURED (no defaults: a shipment is never
-  // booked with a guessed weight or size — until set, and until every product
-  // has weight_g, the Shiprocket order stops with an error naming what's missing):
+  // SHIPROCKET ONLY — CONROY's plastic-bag packaging, MEASURED (no defaults: a
+  // Shiprocket shipment is never booked with a guessed weight or size — until
+  // set, and until every product has weight_g, the Shiprocket order stops with
+  // an error naming what's missing). Delhivery keeps production's rule: product
+  // weight_g, 650 g per unit when unset, no dimensions sent.
   //   {"bagWeightG": <grams of ONE empty bag>,
   //    "parcels": {"1": {"lengthCm":…,"breadthCm":…,"heightCm":…}, "2": {…}, "3": {…}}}
   // parcels = the packed parcel's measured outer size for that many bags (1 bag per item).
@@ -190,8 +210,8 @@ const EnvSchema = z.object({
   // Mock mode only: where the fake label/manifest PDFs are served from (this
   // backend's own /api/dev/shiprocket-mock routes).
   SHIPROCKET_MOCK_ASSET_BASE: z.string().trim().default("http://localhost:4000/api"),
-  // Public tracking page for shipments booked with Delhivery before the
-  // switch — a plain link for historical orders, no API call.
+  // Public tracking page for Delhivery shipments ({awb} is replaced) — a plain
+  // link shown in the admin panel, no API call.
   DELHIVERY_TRACKING_URL_TEMPLATE: z.string().default("https://www.delhivery.com/track/package/{awb}"),
 
   // How lifecycle WhatsApp messages are delivered:
@@ -261,11 +281,17 @@ if (parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true" && parsed.data.NODE_ENV 
 }
 
 const shiprocketMode = parsed.data.SHIPROCKET_MODE;
-if (isProduction && shiprocketMode === "mock") {
+const shiprocketIsDefault = parsed.data.SHIPPING_PROVIDER_DEFAULT === "shiprocket";
+// Shiprocket's startup warnings matter only once it books new shipments; with
+// Delhivery as the default (production) it is dormant and stays quiet.
+if (shiprocketIsDefault && shiprocketMode === "off") {
+  console.warn("⚠️  SHIPPING_PROVIDER_DEFAULT=shiprocket but SHIPROCKET_MODE=off — new shipments will fail.\n");
+}
+if (isProduction && shiprocketIsDefault && shiprocketMode === "mock") {
   console.error("❌ SHIPROCKET_MODE=mock in production — shipment booking is refused. Set SHIPROCKET_MODE=live (and SHIPROCKET_LIVE_BOOKING_ENABLED=true) to ship.\n");
 }
 const shiprocketLiveApprovedHere = isProduction || parsed.data.SHIPROCKET_NONPROD_LIVE_APPROVED === "true";
-if (shiprocketMode === "live" && !shiprocketLiveApprovedHere) {
+if (shiprocketIsDefault && shiprocketMode === "live" && !shiprocketLiveApprovedHere) {
   console.warn("⚠️  SHIPROCKET_MODE=live outside production without SHIPROCKET_NONPROD_LIVE_APPROVED=true — every Shiprocket call is refused.\n");
 }
 

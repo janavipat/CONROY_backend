@@ -156,7 +156,7 @@ export function buildShiprocketOrder(input: CreateShipmentInput): PayloadResult 
   // ── Parcel ─────────────────────────────────────────────────────────────
   const d = input.dimensionsCm;
   for (const side of ["length", "breadth", "height"] as const) {
-    if (!(d?.[side] > 0.5)) errors.push(`Package ${side} must be more than 0.5 cm.`);
+    if (!((d?.[side] ?? 0) > 0.5)) errors.push(`Package ${side} must be more than 0.5 cm.`);
   }
   if (!(input.weightG > 0)) errors.push("Package weight must be more than 0.");
 
@@ -214,9 +214,10 @@ export function buildShiprocketOrder(input: CreateShipmentInput): PayloadResult 
     // "Calculated sub total amount in Rupee after deductions" — the items
     // less the discount; shipping travels in its own field above.
     sub_total: input.itemsTotal - input.discount,
-    length: d.length,
-    breadth: d.breadth,
-    height: d.height,
+    // Present: validated above (every side > 0.5 cm) or the build stopped.
+    length: d!.length,
+    breadth: d!.breadth,
+    height: d!.height,
     weight: gramsToKg(input.weightG),
   };
   return { ok: true, payload };

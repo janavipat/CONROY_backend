@@ -10,14 +10,18 @@
 -- every order, payment, customer and stock change made after the deployment
 -- is preserved. Only behaviour the old code depends on is put back:
 --
---  1. shipments.provider / shipment_events.provider default back to
---     'delhivery' — the old code inserts shipment rows WITHOUT a provider, so
---     with the new default ('shiprocket') its Delhivery shipments would be
---     mislabelled.
+--  1. shipments.provider / shipment_events.provider default = 'delhivery' —
+--     the old code inserts shipment rows WITHOUT a provider. The current
+--     shipping-v3.sql / shipping-v4.sql already keep that default; this
+--     re-asserts it for a database that ran an earlier draft of them (which
+--     set 'shiprocket'), where the old code's Delhivery shipments would
+--     otherwise be mislabelled. A no-op otherwise.
 --
--- Shipments created by the new code keep provider = 'shiprocket' (true
--- history). The old code cannot track or cancel those: list them with the
--- query at the end and handle them in the Shiprocket panel.
+-- Shipments created with Shiprocket (only if SHIPPING_PROVIDER_DEFAULT was
+-- switched to shiprocket) keep provider = 'shiprocket' (true history). The
+-- old code cannot track or cancel those: list them with the query at the end
+-- and handle them in the Shiprocket panel. Delhivery shipments created by the
+-- new code are ordinary Delhivery rows the old code handles as before.
 -- Re-runnable.
 -- ============================================================================
 

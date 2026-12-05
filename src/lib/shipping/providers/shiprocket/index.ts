@@ -14,7 +14,9 @@ export { bookingBlockedReason, orderOnlyMode } from "./common.js";
 export { getOrder } from "./orders.js";
 
 /**
- * Shiprocket — CONROY's only courier integration.
+ * Shiprocket — dormant until SHIPPING_PROVIDER_DEFAULT=shiprocket (Delhivery
+ * is the default courier). Only shipments whose row says provider =
+ * 'shiprocket' ever reach this module (lib/shipping/registry.ts).
  *
  * Booking follows the documented sequence, one API call per step:
  *   1. payload built + validated locally (nothing invalid is ever sent)

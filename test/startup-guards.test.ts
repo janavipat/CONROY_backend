@@ -71,6 +71,24 @@ test("production + SHIPROCKET_MODE=mock → starts, but mock booking is blocked 
   assert.match(ok.stderr, /SHIPROCKET_MODE=mock in production/);
 });
 
+test("production with SHIPPING_PROVIDER_DEFAULT unset/empty → Delhivery, and dormant Shiprocket raises no startup alarm", () => {
+  for (const value of ["", "  "]) {
+    const r = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: value, SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.out.provider, "delhivery");
+    assert.doesNotMatch(r.stderr, /SHIPROCKET_MODE=mock in production/);
+  }
+  const explicit = probe({ SHIPPING_PROVIDER_DEFAULT: "delhivery" });
+  assert.equal(explicit.out.provider, "delhivery");
+});
+
+test("SHIPPING_PROVIDER_DEFAULT accepts only delhivery | shiprocket", () => {
+  assert.equal(probe({ SHIPPING_PROVIDER_DEFAULT: "shiprocket" }).out.provider, "shiprocket");
+  const bad = probe({ SHIPPING_PROVIDER_DEFAULT: "bluedart" });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /SHIPPING_PROVIDER_DEFAULT/);
+});
+
 test("live outside production is refused unless explicitly approved", () => {
   const refused = probe({ SHIPROCKET_MODE: "live", SHIPROCKET_LIVE_BOOKING_ENABLED: "true" });
   assert.equal(refused.code, 0, refused.stderr);

@@ -1,9 +1,24 @@
-# Shipping — Shiprocket
+# Shipping — Delhivery (default) and Shiprocket (dormant)
 
-Shiprocket is CONROY's only courier integration. Delhivery's API integration
-has been retired: shipments booked with Delhivery before the switch keep their
-records (`shipments.provider = 'delhivery'`) and stay readable in the admin
-panel, but nothing calls the Delhivery API any more.
+Two courier integrations, chosen by configuration:
+
+- **New shipments** use `SHIPPING_PROVIDER_DEFAULT` — `delhivery` (the default,
+  also when unset) or `shiprocket`.
+- **An existing shipment** is always handled by the courier on its row
+  (`shipments.provider`; missing/unknown = Delhivery) — booking retries,
+  tracking, cancellation and webhooks — whatever the default says.
+
+Delhivery is production's courier and behaves exactly as on `origin/main`
+(312e740): the API files under `lib/shipping/providers/delhivery/` are
+production's verbatim, one booking call (`POST /api/cmu/create.json`), weight =
+Σ(`products.weight_g` || 650 g) × quantity, no dimensions, the webhook
+`POST /api/webhooks/delhivery/:token` (`DELHIVERY_WEBHOOK_TOKEN`), no polling.
+`test/delhivery-equivalence.test.ts` runs production's own code side by side
+with this branch and compares the exact Delhivery requests. With the default,
+Shiprocket is never contacted (`test/shiprocket-dormant.test.ts`).
+
+The rest of this page describes the Shiprocket flow, used only for shipments
+whose provider is `shiprocket`.
 
 ## Flow
 
@@ -41,9 +56,9 @@ with an AWB is never booked again.
 In production, `SHIPROCKET_MODE=mock` refuses to book: a simulated AWB can
 never reach a real customer.
 
-## Package weight and dimensions
+## Package weight and dimensions (Shiprocket only)
 
-Never guessed. The parcel weight is the sum of every unit's `products.weight_g`
+Never guessed (Delhivery keeps production's 650 g-per-unit fallback). The parcel weight is the sum of every unit's `products.weight_g`
 plus the chosen box's own weight; its dimensions are that box's outer size.
 Boxes are configured in `SHIPPING_PACKAGES` (JSON) — the smallest box whose
 `maxUnits` holds the order is used. Missing product weights, no configured
@@ -62,21 +77,23 @@ out for delivery, delivered, cancelled, refunds. Shipment created, picked up,
 in transit and delivery exception have **no approved template yet**: recorded
 under simulation, skipped in live delivery until a template name is configured.
 
-## Historical Delhivery shipments
+## Delhivery shipments once Shiprocket is the default
 
-Readable (AWB, label, events, a public tracking link); never polled; the old
-`/api/webhooks/delhivery/*` endpoint is gone. Cancelling an order whose
-Delhivery shipment is still live is refused with an instruction to cancel it
-in the Delhivery panel. An order with a pre-switch Delhivery attempt that never
-got an AWB is booked with Shiprocket only after an admin confirms nothing was
-booked at Delhivery (`POST /api/admin/orders/:id/shipment` with
-`{ "confirmNoDelhiveryBooking": true }`).
+They stay with Delhivery: tracked, cancelled and updated by webhook through
+Delhivery, never polled. A Delhivery attempt that never got an AWB is retried
+with Delhivery; an admin can instead move it to Shiprocket — only while
+Shiprocket is the default — after confirming nothing was booked at Delhivery
+(`POST /api/admin/orders/:id/shipment` with `{ "confirmNoDelhiveryBooking": true }`).
+
+Pickup, manifest and serviceability are Shiprocket steps: for a Delhivery
+shipment the admin endpoints answer "not applicable" without calling anyone.
 
 ## Database
 
 Run `supabase/shipping-v3.sql` after `shipping.sql`, `shipping-v2.sql` and
 `whatsapp-notifications.sql`. Additive and re-runnable; existing rows are not
-rewritten. Checked against PostgreSQL 16 by `npm run check:migrations`.
+rewritten. The `provider` column defaults stay `'delhivery'`; the code always
+writes the provider explicitly. Checked against PostgreSQL 16 by `npm run check:migrations`.
 
 ## Commands
 
@@ -93,4 +110,6 @@ Supply and approve: `SHIPPING_PACKAGES` (real boxes), `products.weight_g` for
 every product, the Shiprocket pickup-location nickname + PIN code, the API
 user, the webhook token, and whether HSN / GST rate should be sent. Then set
 `SHIPROCKET_MODE=live` and, only when ready to book real parcels,
-`SHIPROCKET_LIVE_BOOKING_ENABLED=true`.
+`SHIPROCKET_LIVE_BOOKING_ENABLED=true`. Shiprocket books nothing until
+`SHIPPING_PROVIDER_DEFAULT=shiprocket` is set; switching back to `delhivery`
+never strands a shipment (each stays with the courier on its row).

@@ -12,12 +12,13 @@ import { releaseOrderStock } from "../../lib/inventory.js";
  *
  *   1. load the order; check ownership (customer) and that it is cancellable
  *      — shipped/delivered orders are NOT cancelled here: that is a return;
- *   2. stop it at Shiprocket FIRST (stopShipmentsForOrder → cancelBooking:
+ *   2. stop it at the courier FIRST — the one on each shipment row, Delhivery
+ *      or Shiprocket (stopShipmentsForOrder → cancelBooking;
  *      read status → cancel → read back to confirm). A refusal or an
  *      unconfirmed cancel changes nothing locally (409 / 503);
  *   3. only then mark the order cancelled — conditionally, so of two
  *      concurrent or duplicate cancellations exactly one writes (the other: 409);
- *   4. retire the queued Shiprocket create job, record the shipments as
+ *   4. retire the queued courier create job, record the shipments as
  *      cancelled, release the stock EXACTLY once, notify.
  */
 export interface CancelOrderParams {
@@ -48,7 +49,7 @@ export async function cancelOrderFlow(p: CancelOrderParams): Promise<Record<stri
     throw new ApiError(409, "This order has already shipped and can no longer be cancelled — please request a return once it arrives.");
   }
 
-  // 2. The courier first. Nothing local changes unless Shiprocket confirms.
+  // 2. The courier first. Nothing local changes unless the courier confirms.
   const stop = await stopShipmentsForOrder(id);
   if (stop.blocked) throw new ApiError(stop.blocked.status, stop.blocked.message);
 

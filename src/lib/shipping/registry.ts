@@ -1,74 +1,58 @@
 import { env } from "../../config/env.js";
+import { delhiveryProvider } from "./providers/delhivery/index.js";
 import { shiprocketProvider } from "./providers/shiprocket/index.js";
-import type { ProviderName, ShippingError, ShippingProvider } from "./provider.js";
+import type { ProviderName, ShippingProvider } from "./provider.js";
 
 /**
  * The only way business logic reaches a courier.
  *
- * Shiprocket is the single active courier: every new shipment is booked with
- * it, and there is no provider choice anywhere.
- *
- * Shipments booked with Delhivery before the switch keep provider =
- * 'delhivery' on their row. Their records, AWBs and event history stay
- * readable, but the Delhivery API integration is gone — those rows get the
- * stand-in below, which never makes a network call and tells the operator to
- * act in the Delhivery panel instead.
+ *  - NEW shipments use SHIPPING_PROVIDER_DEFAULT — "delhivery" unless it is
+ *    set to "shiprocket". Delhivery is production's courier and the default;
+ *    Shiprocket stays dormant until configuration switches it on.
+ *  - An EXISTING shipment is always handled by the courier recorded on its row
+ *    (`shipments.provider`), whatever the current default — so switching the
+ *    default (forward or back) never strands a shipment.
  */
 
-export function isProviderName(value: unknown): value is ProviderName {
-  return value === "shiprocket" || value === "delhivery";
-}
-
-const RETIRED = "The Delhivery integration has been retired — this shipment was booked with Delhivery before the switch to Shiprocket. Manage it in the Delhivery panel.";
-const retiredError = (): ShippingError => ({ message: RETIRED, classification: "permanent", code: "PROVIDER_RETIRED" });
-
-/** Read-only stand-in for historical Delhivery shipments. No network, ever. */
-export const retiredDelhivery: ShippingProvider = {
-  name: "delhivery",
-  async createShipment(input) {
-    return { ok: false, refNo: input.orderId, raw: null, error: retiredError() };
-  },
-  async cancelBooking() {
-    return { outcome: "failed", message: RETIRED, raw: null };
-  },
-  async trackShipment() {
-    return { ok: false, events: [], raw: null, error: retiredError() };
-  },
-  async generateLabel() {
-    return { ok: false, error: retiredError() };
-  },
-  async generateManifest() {
-    return { ok: false, error: retiredError() };
-  },
-  async requestPickup() {
-    return { ok: false, raw: null, error: retiredError() };
-  },
-  async checkServiceability() {
-    return { ok: false, serviceable: false, codAvailable: false, prepaidAvailable: false, raw: null, error: retiredError() };
-  },
-  async findExisting() {
-    return null;
-  },
-  trackingUrl: (awb) => env.DELHIVERY_TRACKING_URL_TEMPLATE.replace("{awb}", encodeURIComponent(awb)),
-  normalizeStatus: () => null,
+const PROVIDERS: Record<ProviderName, ShippingProvider> = {
+  delhivery: delhiveryProvider,
+  shiprocket: shiprocketProvider,
 };
 
-/** The courier every new shipment is booked with. */
+export function isProviderName(value: unknown): value is ProviderName {
+  return value === "delhivery" || value === "shiprocket";
+}
+
+export function getProvider(name: ProviderName): ShippingProvider {
+  return PROVIDERS[name];
+}
+
+/** Courier name for NEW shipments. */
+export function defaultProviderName(): ProviderName {
+  return env.SHIPPING_PROVIDER_DEFAULT;
+}
+
+/** The courier every NEW shipment is booked with (SHIPPING_PROVIDER_DEFAULT). */
 export function activeProvider(): ShippingProvider {
-  return shiprocketProvider;
+  return getProvider(defaultProviderName());
+}
+
+/** The courier name recorded on a row; missing or unknown → Delhivery. */
+export function rowProviderName(row: { provider?: string | null } | null | undefined): ProviderName {
+  const name = row?.provider;
+  return isProviderName(name) ? name : "delhivery";
 }
 
 /**
- * The courier that holds an existing shipment row. A row without a provider
- * predates the column and was written by the only courier that existed then.
+ * The courier that holds an existing shipment row. A row without a (known)
+ * provider predates the column and was written by Delhivery — the only
+ * courier that existed then, and the column's database default.
  */
 export function providerForShipment(row: { provider?: string | null } | null | undefined): ShippingProvider {
-  const name = row?.provider;
-  if (name === "shiprocket") return shiprocketProvider;
-  return retiredDelhivery;
+  return getProvider(rowProviderName(row));
 }
 
-/** "Shiprocket" / "Delhivery" for messages. */
+/** "Shiprocket" / "Delhivery" for messages. Missing/unknown → Delhivery. */
 export function providerLabel(name: string | null | undefined): string {
-  return name === "delhivery" ? "Delhivery" : "Shiprocket";
+  return name === "shiprocket" ? "Shiprocket" : "Delhivery";
 }

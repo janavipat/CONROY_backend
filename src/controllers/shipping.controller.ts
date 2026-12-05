@@ -4,21 +4,23 @@ import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
 import { createShipmentForOrder, SHIPMENT_OPTIONAL_COLUMNS } from "../services/shipping/createShipment.js";
 import { runMaintenancePass } from "../services/cron.js";
-import { activeProvider, providerForShipment, providerLabel } from "../lib/shipping/registry.js";
+import { activeProvider, defaultProviderName, providerForShipment, providerLabel } from "../lib/shipping/registry.js";
+import { isNotApplicable } from "../lib/shipping/providers/delhivery/index.js";
 import { buildPackage } from "../lib/shipping/package.js";
 import { writeWithOptionalColumns } from "../lib/dbCompat.js";
 
 const createShipmentBody = z
   .object({
-    // Operator confirmation for an order with a pre-switch Delhivery attempt
-    // (see CreateShipmentOptions in createShipment.ts).
+    // Operator confirmation for moving a Delhivery attempt without an AWB to
+    // Shiprocket (see CreateShipmentOptions in createShipment.ts).
     confirmNoDelhiveryBooking: z.boolean().optional(),
   })
   .default({});
 
 /**
- * POST /api/admin/orders/:orderId/shipment — books the order with Shiprocket
- * (the only courier). Idempotent: an order that already has an AWB is
+ * POST /api/admin/orders/:orderId/shipment — books the order with its courier:
+ * the one on its shipment row, or SHIPPING_PROVIDER_DEFAULT (default
+ * Delhivery) for a new one. Idempotent: an order that already has an AWB is
  * reported, never booked twice.
  */
 export async function createShipmentAction(req: Request, res: Response) {
@@ -63,8 +65,8 @@ async function patchShipment(id: string, patch: Record<string, unknown>) {
 
 /**
  * GET /api/admin/orders/:orderId/shipment/track — the courier's own view of a
- * shipment. Read-only. Historical Delhivery shipments return their stored
- * record with a note: the Delhivery API is no longer called.
+ * shipment, through the courier that holds it (Delhivery: production's
+ * tracking call, GET /api/v1/packages/json/). Read-only.
  */
 export async function trackShipmentForOrder(req: Request, res: Response) {
   const row = await shipmentRow(req.params.orderId);
@@ -95,6 +97,11 @@ export async function requestPickupAction(req: Request, res: Response) {
   const row = await shipmentRow(req.params.orderId);
   const provider = providerForShipment(row);
   const result = await provider.requestPickup(refOf(row));
+  if (!result.ok && isNotApplicable(result.error)) {
+    // Delhivery: no such step (no call made) — nothing recorded on the row.
+    res.status(422).json({ ok: false, message: result.error?.message, data: null });
+    return;
+  }
   if (!result.ok) {
     await patchShipment(row.id as string, { pickup_status: "failed", last_error: result.error?.message?.slice(0, 1000) ?? null });
     res.status(422).json({ ok: false, message: result.error?.message ?? "Pickup could not be requested.", data: null });
@@ -136,6 +143,7 @@ export async function generateManifestAction(req: Request, res: Response) {
   const provider = providerForShipment(row);
   const manifest = await provider.generateManifest(refOf(row));
   if (!manifest.ok) {
+    // (Delhivery: "not applicable", no call made.)
     res.status(422).json({ ok: false, message: manifest.error?.message ?? "The manifest could not be generated.", data: null });
     return;
   }
@@ -156,9 +164,22 @@ const serviceabilityQuery = z.object({
  * GET /api/admin/shipping/serviceability?pincode=&cod=&weightG=&value=
  * Read-only Shiprocket check: couriers with rates and ETAs. Creates nothing.
  * Uses the smallest configured box for its dimensions when one exists.
+ *
+ * Only while Shiprocket is the default courier. With Delhivery (the default)
+ * it answers without contacting any courier: production never called a
+ * serviceability API, and Shiprocket stays dormant.
  */
 export async function checkServiceabilityAction(req: Request, res: Response) {
   const q = serviceabilityQuery.parse(req.query);
+  if (defaultProviderName() !== "shiprocket") {
+    res.json({
+      ok: false,
+      provider: defaultProviderName(),
+      message: "Courier quotes are available only when Shiprocket is the default courier (SHIPPING_PROVIDER_DEFAULT=shiprocket). No courier was contacted.",
+      data: null,
+    });
+    return;
+  }
   const packed = buildPackage([{ title: "parcel", quantity: 1, weightG: q.weightG }]);
   const result = await activeProvider().checkServiceability({
     deliveryPincode: q.pincode,

@@ -132,14 +132,17 @@ try {
   ok("NOT VALID check DOES block updates of a row with an unexpected status (confirms the pre-check is needed)", e.code);
 }
 
-// 9. shipping-v3.sql: Shiprocket-only defaults, historical rows untouched.
+// 9. shipping-v3.sql: Shiprocket columns; the provider default stays 'delhivery'; historical rows untouched.
 const legacy = await db.query(`select provider, waybill, manifest_url, pickup_status from public.shipments where waybill = 'DLV000001'`);
 legacy.rows[0]?.provider === "delhivery" && legacy.rows[0]?.manifest_url === null && legacy.rows[0]?.pickup_status === null
   ? ok("v3: historical Delhivery shipment keeps provider='delhivery', new columns null")
   : bad("v3: historical shipment", JSON.stringify(legacy.rows));
 await db.query(`insert into public.orders (id, email, subtotal, status) values ('44444444-4444-4444-4444-444444444444', 'a@b.in', 1999, 'paid')`);
-const fresh = await db.query(`insert into public.shipments (order_id, ref_no) values ('44444444-4444-4444-4444-444444444444', 'x') returning provider`);
-fresh.rows[0]?.provider === "shiprocket" ? ok("v3: new shipments default to provider='shiprocket'") : bad("v3: default provider", JSON.stringify(fresh.rows));
+const shDefault = await db.query(`select column_default from information_schema.columns where table_name = 'shipments' and column_name = 'provider'`);
+/delhivery/.test(shDefault.rows[0]?.column_default ?? "") ? ok("v3: shipments.provider default stays 'delhivery'") : bad("v3: default provider", JSON.stringify(shDefault.rows));
+// The code always writes provider explicitly — a Shiprocket row:
+const fresh = await db.query(`insert into public.shipments (order_id, ref_no, provider) values ('44444444-4444-4444-4444-444444444444', 'x', 'shiprocket') returning provider`);
+fresh.rows[0]?.provider === "shiprocket" ? ok("v3: an explicit provider='shiprocket' insert is kept") : bad("v3: explicit provider", JSON.stringify(fresh.rows));
 await expectError("v3: pickup_status check", `update public.shipments set pickup_status = 'maybe'`, [], "23514");
 await db.query(`update public.shipments set pickup_status = 'requested', package_length_cm = 30, package_breadth_cm = 25, package_height_cm = 4, shipping_charge = 61, manifest_url = 'm' where order_id = '44444444-4444-4444-4444-444444444444'`)
   .then(() => ok("v3: new shipment columns writable"), (e) => bad("v3 columns", e.message));
@@ -162,7 +165,17 @@ await db.query(`insert into public.orders (email, subtotal, status) values ('a@b
   .then(() => ok("v4: many orders without a checkout_key still allowed"), (e) => bad("v4 null keys", e.message));
 
 const evDefault = await db.query(`select column_default from information_schema.columns where table_name = 'shipment_events' and column_name = 'provider'`);
-/shiprocket/.test(evDefault.rows[0]?.column_default ?? "") ? ok("v4: shipment_events.provider defaults to shiprocket") : bad("v4 events default", JSON.stringify(evDefault.rows));
+/delhivery/.test(evDefault.rows[0]?.column_default ?? "") ? ok("v4: shipment_events.provider default stays 'delhivery'") : bad("v4 events default", JSON.stringify(evDefault.rows));
+// A database that ran an earlier draft of v3/v4 (defaults 'shiprocket') is put back by re-running them.
+await db.exec(`alter table public.shipments alter column provider set default 'shiprocket';
+  alter table public.shipment_events alter column provider set default 'shiprocket';`);
+for (const f of ["shipping-v3.sql", "shipping-v4.sql"]) await db.exec(fs.readFileSync(path.join(REPO, f), "utf8"));
+{
+  const d = await db.query(`select table_name, column_default from information_schema.columns where table_name in ('shipments', 'shipment_events') and column_name = 'provider'`);
+  d.rows.length === 2 && d.rows.every((r) => /delhivery/.test(r.column_default ?? ""))
+    ? ok("v3/v4 re-run restore provider default 'delhivery' after an earlier 'shiprocket' draft")
+    : bad("v3/v4 default restore", JSON.stringify(d.rows));
+}
 // cancel-order.sql re-run after shipping.sql must keep the courier statuses.
 await db.exec(fs.readFileSync(path.join(REPO, "cancel-order.sql"), "utf8").replace(/create extension if not exists "?pgcrypto"?;/gi, ""));
 await db.query(`update public.orders set fulfillment_status = 'Manifested' where id = '44444444-4444-4444-4444-444444444444'`)

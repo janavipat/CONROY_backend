@@ -18,6 +18,9 @@ alter table public.orders add column if not exists checkout_key text;
 create unique index if not exists orders_checkout_key_uq
   on public.orders (checkout_key) where checkout_key is not null;
 
--- New tracking events are Shiprocket's (shipping-v3.sql already did this for
--- shipments.provider). Historical Delhivery events keep their value.
-alter table public.shipment_events alter column provider set default 'shiprocket';
+-- Tracking events: the column default stays 'delhivery' (as shipping-v2.sql
+-- created it), matching shipments.provider. The code writes provider
+-- explicitly for every event; production's current backend writes none, and
+-- its events are Delhivery's. Re-asserted so a database that ran an earlier
+-- draft of this file (default 'shiprocket') is put back.
+alter table public.shipment_events alter column provider set default 'delhivery';

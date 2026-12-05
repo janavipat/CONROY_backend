@@ -1,6 +1,6 @@
 import { supabaseAdmin } from "../../lib/supabase.js";
 import type { NormalizedShipmentEvent, ProviderName } from "../../lib/shipping/provider.js";
-import { eventForScan, notifyOrderEvent } from "../../lib/orderNotifications.js";
+import { eventForScan, notifyOrderEvent, type OrderEvent } from "../../lib/orderNotifications.js";
 import { writeWithOptionalColumns } from "../../lib/dbCompat.js";
 
 /**
@@ -39,7 +39,7 @@ export interface ApplyScanResult {
 /**
  * Records one courier tracking event and, if it's a real forward step,
  * advances the order's fulfillment_status and tells the customer. Called from
- * both the Shiprocket webhook and the reconciliation poll — the only place
+ * the courier webhooks and the reconciliation poll — the only place
  * that writes shipment_events or moves fulfillment_status from a courier
  * event, so these guarantees hold whichever path an event arrived by:
  *
@@ -52,6 +52,8 @@ export interface ApplyScanResult {
  *    and moment (orderNotifications.ts).
  */
 export async function applyScan(event: NormalizedShipmentEvent, provider: ProviderName = "shiprocket"): Promise<ApplyScanResult> {
+  if (provider === "delhivery") return applyDelhiveryScan(event);
+
   const { data: shipment } = await supabaseAdmin
     .from("shipments")
     .select("*")
@@ -136,6 +138,101 @@ export async function applyScan(event: NormalizedShipmentEvent, provider: Provid
       courierName: (shipment.courier_name as string) ?? null,
       trackingUrl: (shipment.tracking_url as string) ?? null,
     });
+  }
+
+  return { applied: true, deduped: false, unmatched: false };
+}
+
+/**
+ * Production's customer messages for a Delhivery event (origin/main
+ * lib/orderNotifications.ts eventForFulfillmentStatus): Delhivery events carry
+ * no tracking "milestone", so they are mapped by the status they move the
+ * order to, exactly as production did.
+ */
+function delhiveryCustomerEvent(internalStatus: string): OrderEvent | null {
+  switch (internalStatus) {
+    case "Shipped":
+      return "order_shipped";
+    case "Out For Delivery":
+      return "order_out_for_delivery";
+    case "Delivered":
+      return "order_delivered";
+    case "Cancelled":
+      return "order_cancelled";
+    default:
+      return null;
+  }
+}
+
+/**
+ * A Delhivery scan (webhook) — production's applyScan (origin/main
+ * services/shipping/applyScan.ts), step for step: persist the raw scan;
+ * record the courier status on the shipment; move the order forward unless
+ * the event is unrecognised (rank 0) or of lower rank than the order's
+ * current status; tell the customer about Shipped / Out For Delivery /
+ * Delivered / Cancelled. Result shape and values are production's.
+ *
+ * Only two things differ, both database-side: the shipment is matched within
+ * Delhivery's own rows (provider = 'delhivery'), so a Shiprocket shipment
+ * carrying the same AWB can never be touched, and the event row records
+ * provider = 'delhivery' (the column's default for these rows anyway).
+ */
+async function applyDelhiveryScan(event: NormalizedShipmentEvent): Promise<ApplyScanResult> {
+  const { data: shipment } = await supabaseAdmin
+    .from("shipments")
+    .select("id, order_id")
+    .eq("waybill", event.waybill)
+    .eq("provider", "delhivery")
+    .maybeSingle();
+
+  // Persist the raw scan first — evidence for disputes/support regardless of
+  // whether we can act on it.
+  const { error: insErr } = await writeWithOptionalColumns(
+    {
+      shipment_id: shipment?.id ?? null,
+      waybill: event.waybill,
+      status: event.status,
+      status_type: event.statusType ?? null,
+      location: event.location ?? null,
+      remark: event.remark ?? null,
+      occurred_at: event.occurredAt,
+      payload: event.payload,
+      provider: "delhivery",
+    } as Record<string, unknown>,
+    ["provider"],
+    (row) => supabaseAdmin.from("shipment_events").insert(row),
+  );
+  if (insErr) {
+    if (insErr.code === "23505") return { applied: false, deduped: true, unmatched: false };
+    throw new Error(insErr.message);
+  }
+
+  if (!shipment) return { applied: false, deduped: false, unmatched: true };
+
+  await supabaseAdmin
+    .from("shipments")
+    .update({ status: event.status, updated_at: new Date().toISOString() })
+    .eq("id", shipment.id);
+
+  // rank 0 = an event status-map.ts didn't recognize — record it, but don't
+  // let an unknown event touch the order's fulfillment_status.
+  if (event.rank <= 0) return { applied: false, deduped: false, unmatched: false };
+
+  const { data: order } = await supabaseAdmin
+    .from("orders")
+    .select("fulfillment_status")
+    .eq("id", shipment.order_id)
+    .maybeSingle();
+  const currentRank = FULFILLMENT_RANK[(order?.fulfillment_status as string) ?? ""] ?? 0;
+
+  // The monotonic guarantee: never let a lower-rank event undo a higher one.
+  if (event.rank < currentRank) return { applied: false, deduped: false, unmatched: false };
+
+  await supabaseAdmin.from("orders").update({ fulfillment_status: event.internalStatus }).eq("id", shipment.order_id);
+
+  const customerEvent = delhiveryCustomerEvent(event.internalStatus);
+  if (customerEvent) {
+    void notifyOrderEvent(customerEvent, shipment.order_id as string, { waybill: event.waybill });
   }
 
   return { applied: true, deduped: false, unmatched: false };

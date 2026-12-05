@@ -3,9 +3,9 @@ import type { ShipAddress } from "../pricing.js";
 export type { ShipAddress };
 
 /**
- * Courier names a shipment row can carry (`shipments.provider`). Shiprocket
- * is the only active integration; "delhivery" survives only on rows booked
- * before the switch, which stay readable but are never sent to any API.
+ * Courier names a shipment row can carry (`shipments.provider`). NEW
+ * shipments use SHIPPING_PROVIDER_DEFAULT (default "delhivery"); an existing
+ * shipment is always handled by the courier recorded on its row.
  */
 export type ProviderName = "shiprocket" | "delhivery";
 
@@ -56,8 +56,12 @@ export interface CreateShipmentInput {
   payable: number;
   /** Final packed parcel, grams. */
   weightG: number;
-  /** Final packed parcel, centimetres. */
-  dimensionsCm: PackageDimensions;
+  /**
+   * Final packed parcel, centimetres. Shiprocket requires it (its payload
+   * validation refuses a booking without one); Delhivery never receives it —
+   * production's Delhivery payload has no dimensions.
+   */
+  dimensionsCm?: PackageDimensions;
   /**
    * Progress from an earlier, interrupted attempt (multi-step couriers):
    * an attempt resumes instead of creating a second courier order.

@@ -16,7 +16,8 @@ const ACTIVE_STAGES = ["awb_assigned", "booked"];
  * row is touched so the next pass moves on — finished shipments can never
  * crowd out live ones.
  *
- * Historical Delhivery shipments are never polled: that integration is retired.
+ * Delhivery shipments are never polled — production never polled them; their
+ * updates arrive through the Delhivery webhook.
  */
 export async function pollActiveShipments(limit = 20): Promise<{ polled: number; applied: number }> {
   const { data, error } = await supabaseAdmin

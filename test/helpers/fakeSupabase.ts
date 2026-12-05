@@ -35,10 +35,11 @@ const UNIQUE_WHERE: Record<string, (r: Row) => boolean> = {
 
 const DEFAULTS: Record<string, () => Row> = {
   orders: () => ({ status: "pending", fulfillment_status: "Pending", refund_status: "None", discount: 0, currency: "INR", created_at: new Date().toISOString(), deleted_at: null }),
-  // shipping-v3.sql: new shipments default to Shiprocket.
-  shipments: () => ({ status: "pending", provider: "shiprocket", created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
+  // shipping.sql / shipping-v3.sql: the column default stays Delhivery (the
+  // code always writes provider explicitly on insert).
+  shipments: () => ({ status: "pending", provider: "delhivery", created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
   whatsapp_notifications: () => ({ created_at: new Date().toISOString() }),
-  shipment_events: () => ({ received_at: new Date().toISOString() }),
+  shipment_events: () => ({ provider: "delhivery", received_at: new Date().toISOString() }),
   payment_intents: () => ({ status: "created", extra_payment_ids: [], order_id: null, razorpay_payment_id: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }),
   shipment_jobs: () => ({ state: "queued", attempts: 0, next_run_at: new Date().toISOString(), created_at: new Date().toISOString(), locked_at: null, last_error: null }),
 };

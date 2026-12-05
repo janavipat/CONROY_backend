@@ -41,7 +41,7 @@ export const optionalEmail = z.string().email("Enter a valid email address").opt
 
 /**
  * Checkout's delivery address: as shipAddressSchema, but an Indian 6-digit PIN
- * code. Shiprocket (CONROY's only courier, domestic) rejects anything else.
+ * code. Both couriers (Delhivery, Shiprocket) are domestic-only.
  */
 export const checkoutAddressSchema = shipAddressSchema.extend({
   pincode: z.string().trim().regex(/^[1-9][0-9]{5}$/, "Enter a valid 6-digit PIN code"),

@@ -46,6 +46,17 @@ const fakes: Record<string, string> = {
     },
   }),
   WHATSAPP_DELIVERY: "simulate",
+  // The suites written for Shiprocket choose it explicitly. Production's
+  // default (unset → Delhivery) is covered by delhivery-equivalence.test.ts,
+  // which clears this (env-delhivery-default.ts).
+  SHIPPING_PROVIDER_DEFAULT: "shiprocket",
+  // Delhivery: fake values, a stubbed host (test/helpers/net.ts blocks every
+  // real one). Never production's credentials.
+  DELHIVERY_API_URL: "https://delhivery-api.test",
+  DELHIVERY_API_TOKEN: "fake-delhivery-token",
+  DELHIVERY_CLIENT_NAME: "CONROY-TEST",
+  DELHIVERY_PICKUP_LOCATION: "CONROY TEST PICKUP",
+  DELHIVERY_WEBHOOK_TOKEN: "dl-hook-token",
   SHIPROCKET_MODE: "mock",
   SHIPROCKET_LIVE_BOOKING_ENABLED: "false",
   SHIPROCKET_API_URL: "https://shiprocket-api.test",

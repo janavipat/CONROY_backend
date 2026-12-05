@@ -154,7 +154,9 @@ Bare 10-digit numbers are normalised to E.164 using `OTP_DEFAULT_COUNTRY_CODE` (
 
 ## 📦 Shipping
 
-Orders ship through **Shiprocket** (mock mode by default — no network). Flow,
+Orders ship through **Delhivery** (the default, `SHIPPING_PROVIDER_DEFAULT` unset)
+or **Shiprocket** (dormant until `SHIPPING_PROVIDER_DEFAULT=shiprocket`; mock mode
+by default — no network). Flow,
 safety switches, package rules, tracking, WhatsApp and go-live checklist:
 [`docs/SHIPPING.md`](docs/SHIPPING.md).
 

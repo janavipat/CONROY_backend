@@ -99,15 +99,14 @@ export async function stopShipmentsForOrder(orderId: string): Promise<StopShipme
     }
 
     const provider = providerForShipment(shipment);
-    if (provider.name === "delhivery") {
-      // Booked with Delhivery before the switch: its API is no longer called,
-      // so the booking can't be confirmed stopped from here.
-      return blocked(
-        409,
-        `This order's shipment (AWB ${waybill ?? "unknown"}) was booked with Delhivery before the switch to Shiprocket. Cancel it in the Delhivery panel first.`,
-      );
-    }
-    const booked = Boolean(waybill || providerOrderId);
+    // Delhivery (production's rule): a row Delhivery never acknowledged was
+    // never really booked, so there is no pickup to stop — used to avoid
+    // blocking on a stale row. Shiprocket: any courier order id or AWB is a
+    // booking.
+    const booked =
+      provider.name === "delhivery"
+        ? (shipment.create_response as { success?: boolean } | null)?.success === true
+        : Boolean(waybill || providerOrderId);
 
     const result = await provider.cancelBooking({
       waybill,
@@ -125,7 +124,8 @@ export async function stopShipmentsForOrder(orderId: string): Promise<StopShipme
     }
     if (result.outcome === "failed") {
       // Unresolved — nothing changes while a live shipment could still go out.
-      console.warn(`${provider.name} cancel unresolved for order ${orderId}: ${result.message ?? ""}`);
+      // (The Delhivery adapter has already logged production's own line.)
+      if (provider.name !== "delhivery") console.warn(`${provider.name} cancel unresolved for order ${orderId}: ${result.message ?? ""}`);
       return blocked(503, "We couldn't confirm the cancellation with the courier. Please try again in a moment.");
     }
     // cancelled / cancel_requested / not_found: nothing will be collected.

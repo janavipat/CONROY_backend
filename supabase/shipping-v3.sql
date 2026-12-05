@@ -1,11 +1,13 @@
 -- ============================================================================
--- CONROY — shipping v3: Shiprocket as the only courier
+-- CONROY — shipping v3: Shiprocket columns (Delhivery stays the default courier)
 --
 -- Run AFTER shipping.sql, shipping-v2.sql and whatsapp-notifications.sql.
 -- Additive and re-runnable: every statement is "if not exists" / replaces its
 -- own named constraint, and no existing row is rewritten — shipments booked
 -- with Delhivery before the switch keep provider = 'delhivery', their AWBs,
--- labels and event history exactly as they were.
+-- labels and event history exactly as they were. Delhivery remains the
+-- default courier (SHIPPING_PROVIDER_DEFAULT, default delhivery); Shiprocket
+-- is switched on by configuration only.
 -- ============================================================================
 
 -- ── shipments: everything a Shiprocket booking returns ─────────────────────
@@ -31,10 +33,16 @@ alter table public.shipments drop constraint if exists shipments_pickup_status_c
 alter table public.shipments add constraint shipments_pickup_status_chk
   check (pickup_status is null or pickup_status in ('not_requested','requested','failed','picked_up'));
 
--- New shipments are Shiprocket's. Existing rows are not touched.
-alter table public.shipments alter column provider set default 'shiprocket';
+-- The column default stays 'delhivery' (production's courier). The code
+-- always writes provider explicitly on insert, so the default only matters to
+-- code that doesn't (production's current backend, during a rollout or a
+-- revert) — and that code is Delhivery's. Re-asserted explicitly so a
+-- database that ran an earlier draft of this file (default 'shiprocket') is
+-- put back. Existing rows are not touched.
+alter table public.shipments alter column provider set default 'delhivery';
 
--- Polling picks active Shiprocket shipments oldest-checked first.
+-- Polling picks active Shiprocket shipments oldest-checked first (Delhivery
+-- shipments are never polled, as in production).
 create index if not exists shipments_provider_stage_idx
   on public.shipments (provider, stage, updated_at);
 

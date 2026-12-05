@@ -16,7 +16,7 @@ import {
   generateManifestAction,
 } from "../controllers/shipping.controller.js";
 import { runShipmentJobs } from "../controllers/jobs.controller.js";
-import { courierEventsWebhook } from "../controllers/webhooks.controller.js";
+import { courierEventsWebhook, delhiveryWebhook } from "../controllers/webhooks.controller.js";
 import { mockShiprocketDocument } from "../controllers/devMock.controller.js";
 import { submitChat, listChat, setChatStatus, deleteChat } from "../controllers/chat.controller.js";
 import {
@@ -164,6 +164,9 @@ router.delete("/addresses/:id", requireCustomer("query.phone", "body.customerPho
 // not requireAdmin, since Vercel Cron authenticates differently). GET, not
 // POST: Vercel Cron Jobs always send a GET request, no way to configure that.
 router.get("/jobs/shipment/run", asyncHandler(runShipmentJobs));
+
+// Delhivery webhook — the path token is the auth (checked inside the handler).
+router.post("/webhooks/delhivery/:token", asyncHandler(delhiveryWebhook));
 
 // Shiprocket tracking webhook. Path deliberately avoids "sr", "kr",
 // "shiprocket" and "kartrocket", which Shiprocket refuses in webhook URLs.
