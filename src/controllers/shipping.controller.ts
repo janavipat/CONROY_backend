@@ -2,9 +2,10 @@ import type { Request, Response } from "express";
 import { z } from "zod";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { ApiError } from "../middleware/errors.js";
-import { createShipmentForOrder, SHIPMENT_OPTIONAL_COLUMNS } from "../services/shipping/createShipment.js";
+import { createShipmentForOrder, packageForOrder, SHIPMENT_OPTIONAL_COLUMNS } from "../services/shipping/createShipment.js";
 import { runMaintenancePass } from "../services/cron.js";
-import { activeProvider, defaultProviderName, providerForShipment, providerLabel } from "../lib/shipping/registry.js";
+import { activeProvider, defaultProviderName, getProvider, providerForShipment, providerLabel, rowProviderName } from "../lib/shipping/registry.js";
+import { bookingBlockedReason } from "../lib/shipping/providers/shiprocket/index.js";
 import { isNotApplicable } from "../lib/shipping/providers/delhivery/index.js";
 import { buildPackage } from "../lib/shipping/package.js";
 import { writeWithOptionalColumns } from "../lib/dbCompat.js";
@@ -21,8 +22,8 @@ const createShipmentBody = z
 /**
  * POST /api/admin/orders/:orderId/shipment — books the order with its courier:
  * the one on its shipment row, or SHIPPING_PROVIDER_DEFAULT (default
- * Delhivery) for a new one. Idempotent: an order that already has an AWB is
- * reported, never booked twice.
+ * Shiprocket) for a new one. Idempotent: an order that already has an AWB is
+ * reported, never booked twice. Never switches courier on failure.
  */
 export async function createShipmentAction(req: Request, res: Response) {
   const { orderId } = req.params;
@@ -150,6 +151,88 @@ export async function generateManifestAction(req: Request, res: Response) {
   }
   await patchShipment(row.id as string, { manifest_url: manifest.url });
   res.json({ ok: true, message: "Manifest generated.", data: { manifestUrl: manifest.url } });
+}
+
+/**
+ * Whether this order's shipment is (or, with no shipment yet, will be) a
+ * Shiprocket one. Courier choice and AWB assignment exist only there; an
+ * order whose row says Delhivery keeps Delhivery's own actions.
+ */
+async function shiprocketShipmentOrThrow(orderId: string): Promise<Record<string, unknown> | null> {
+  const { data: row, error } = await supabaseAdmin.from("shipments").select("*").eq("order_id", orderId).maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  const provider = row ? rowProviderName(row) : defaultProviderName();
+  if (provider !== "shiprocket") {
+    throw new ApiError(
+      422,
+      row
+        ? "This order's shipment is with Delhivery. Courier choice and AWB assignment are for Shiprocket shipments; use the Delhivery actions."
+        : "New shipments go to Delhivery (SHIPPING_PROVIDER_DEFAULT=delhivery). Courier choice is for Shiprocket shipments.",
+    );
+  }
+  return (row as Record<string, unknown>) ?? null;
+}
+
+/**
+ * GET /api/admin/orders/:orderId/shipment/couriers — Shiprocket couriers that
+ * can carry THIS order's parcel (real weight + measured size) to its pincode,
+ * with rate, ETA and COD availability. Read-only: nothing is created.
+ */
+export async function listCouriersForOrder(req: Request, res: Response) {
+  const { orderId } = req.params;
+  const row = await shiprocketShipmentOrThrow(orderId);
+  if (row?.waybill) throw new ApiError(422, `This order already has AWB ${String(row.waybill)}.`);
+  const { data: order, error } = await supabaseAdmin.from("orders").select("*, items:order_items(*)").eq("id", orderId).maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!order) throw new ApiError(404, "Order not found.");
+  const packing = await packageForOrder(order as Record<string, unknown>);
+  if (!packing.ok) throw new ApiError(422, packing.message);
+  const cod = order.status === "cod_pending";
+  const result = await getProvider("shiprocket").checkServiceability({
+    deliveryPincode: String(order.ship_pincode ?? ""),
+    cod,
+    weightG: packing.pkg.weightG,
+    declaredValue: Number(order.subtotal ?? 0) - Number(order.discount ?? 0),
+    dimensionsCm: packing.pkg.dimensionsCm,
+  });
+  if (!result.ok) throw new ApiError(422, result.error?.message ?? "Shiprocket could not list couriers for this order.");
+  res.json({
+    ok: true,
+    data: {
+      pincode: order.ship_pincode ?? null,
+      cod,
+      weightG: packing.pkg.weightG,
+      dimensionsCm: packing.pkg.dimensionsCm,
+      bags: packing.pkg.bags,
+      recommendedCourierId: result.recommendedCourierId ?? null,
+      couriers: (result.couriers ?? []).filter((c) => !cod || c.codAvailable),
+    },
+  });
+}
+
+const assignAwbBody = z.object({
+  // Shiprocket courier company id, from GET …/shipment/couriers.
+  courierId: z.string().trim().regex(/^\d{1,10}$/, "Choose a courier from the list."),
+});
+
+/**
+ * POST /api/admin/orders/:orderId/shipment/awb {courierId} — Shiprocket only:
+ * assigns the chosen courier and generates the AWB (then the label, and the
+ * pickup where enabled), resuming from the existing Shiprocket order — never a
+ * second one. Idempotent: an order that already has an AWB keeps it.
+ */
+export async function assignAwbAction(req: Request, res: Response) {
+  const { orderId } = req.params;
+  const { courierId } = assignAwbBody.parse(req.body ?? {});
+  const row = await shiprocketShipmentOrThrow(orderId);
+  if (row?.waybill) {
+    res.json({ ok: true, message: `Already has AWB ${String(row.waybill)}.`, data: { waybill: row.waybill } });
+    return;
+  }
+  const blocked = bookingBlockedReason();
+  if (blocked) throw new ApiError(422, `${blocked} The courier and AWB can't be assigned from CONROY right now.`);
+  const result = await createShipmentForOrder(orderId, { trigger: "admin", courierId });
+  res.status(result.ok ? 200 : 422).json({ ok: result.ok, message: result.message, data: { waybill: result.waybill ?? null } });
 }
 
 const serviceabilityQuery = z.object({

@@ -4,7 +4,7 @@ export type { ShipAddress };
 
 /**
  * Courier names a shipment row can carry (`shipments.provider`). NEW
- * shipments use SHIPPING_PROVIDER_DEFAULT (default "delhivery"); an existing
+ * shipments use SHIPPING_PROVIDER_DEFAULT (default "shiprocket"); an existing
  * shipment is always handled by the courier recorded on its row.
  */
 export type ProviderName = "shiprocket" | "delhivery";
@@ -67,6 +67,16 @@ export interface CreateShipmentInput {
    * an attempt resumes instead of creating a second courier order.
    */
   resume?: ShipmentRef;
+  /**
+   * Stop once the Shiprocket order exists (no AWB, label or pickup), even when
+   * booking is enabled — the automatic path with SHIPROCKET_AUTO_BOOKING=order.
+   */
+  stopAfterOrder?: boolean;
+  /**
+   * A courier the admin chose (Shiprocket courier company id). Used instead of
+   * SHIPROCKET_COURIER_POLICY; refused if it can't deliver this parcel.
+   */
+  courierId?: string;
 }
 
 export interface ShippingError {

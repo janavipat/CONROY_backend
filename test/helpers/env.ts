@@ -46,10 +46,14 @@ const fakes: Record<string, string> = {
     },
   }),
   WHATSAPP_DELIVERY: "simulate",
-  // The suites written for Shiprocket choose it explicitly. Production's
-  // default (unset → Delhivery) is covered by delhivery-equivalence.test.ts,
-  // which clears this (env-delhivery-default.ts).
+  // Shiprocket is also the code default (unset → Shiprocket); set here so the
+  // suites don't depend on it. Delhivery as the default for new shipments is
+  // covered by delhivery-equivalence.test.ts (env-delhivery-default.ts).
   SHIPPING_PROVIDER_DEFAULT: "shiprocket",
+  // Most Shiprocket suites follow a booking through to the AWB. Production's
+  // default (unset → "order": the automatic step creates the Shiprocket order
+  // only) is covered by dual-courier.test.ts (env-production-defaults.ts).
+  SHIPROCKET_AUTO_BOOKING: "awb",
   // The stock suites were written with enforcement on. Production default
   // (unset → off) is covered by inventory-off-default.test.ts.
   INVENTORY_ENFORCEMENT: "on",

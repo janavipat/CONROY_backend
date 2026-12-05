@@ -71,15 +71,30 @@ test("production + SHIPROCKET_MODE=mock → starts, but mock booking is blocked 
   assert.match(ok.stderr, /SHIPROCKET_MODE=mock in production/);
 });
 
-test("production with SHIPPING_PROVIDER_DEFAULT unset/empty → Delhivery, and dormant Shiprocket raises no startup alarm", () => {
+test("SHIPPING_PROVIDER_DEFAULT unset/empty → Shiprocket for new shipments; explicit delhivery keeps Delhivery with dormant Shiprocket raising no alarm", () => {
   for (const value of ["", "  "]) {
-    const r = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: value, SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
+    const r = probe({ SHIPPING_PROVIDER_DEFAULT: value });
     assert.equal(r.code, 0, r.stderr);
-    assert.equal(r.out.provider, "delhivery");
-    assert.doesNotMatch(r.stderr, /SHIPROCKET_MODE=mock in production/);
+    assert.equal(r.out.provider, "shiprocket");
   }
-  const explicit = probe({ SHIPPING_PROVIDER_DEFAULT: "delhivery" });
-  assert.equal(explicit.out.provider, "delhivery");
+  // Production, unset default, Shiprocket left in mock: starts, mock blocked, loud warning.
+  const prodMock = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: "", SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
+  assert.equal(prodMock.code, 0, prodMock.stderr);
+  assert.equal(prodMock.out.provider, "shiprocket");
+  assert.match(prodMock.stderr, /SHIPROCKET_MODE=mock in production/);
+  // Production, Delhivery chosen explicitly: Shiprocket dormant, no alarm.
+  const dlv = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPPING_PROVIDER_DEFAULT: "delhivery", SHIPROCKET_MODE: "mock", WHATSAPP_DELIVERY: "live" });
+  assert.equal(dlv.code, 0, dlv.stderr);
+  assert.equal(dlv.out.provider, "delhivery");
+  assert.doesNotMatch(dlv.stderr, /SHIPROCKET_MODE=mock in production/);
+});
+
+test("SHIPROCKET_AUTO_BOOKING: unset → order; accepts order | awb only", () => {
+  assert.equal(probe({ SHIPROCKET_AUTO_BOOKING: "" }).out.autoBooking, "order");
+  assert.equal(probe({ SHIPROCKET_AUTO_BOOKING: "awb" }).out.autoBooking, "awb");
+  const bad = probe({ SHIPROCKET_AUTO_BOOKING: "always" });
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /SHIPROCKET_AUTO_BOOKING/);
 });
 
 test("SHIPPING_PROVIDER_DEFAULT accepts only delhivery | shiprocket", () => {

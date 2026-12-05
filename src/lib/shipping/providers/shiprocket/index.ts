@@ -14,9 +14,10 @@ export { bookingBlockedReason, orderOnlyMode } from "./common.js";
 export { getOrder } from "./orders.js";
 
 /**
- * Shiprocket — dormant until SHIPPING_PROVIDER_DEFAULT=shiprocket (Delhivery
- * is the default courier). Only shipments whose row says provider =
- * 'shiprocket' ever reach this module (lib/shipping/registry.ts).
+ * Shiprocket — the default courier for NEW shipments (SHIPPING_PROVIDER_DEFAULT,
+ * default shiprocket); Delhivery keeps its own shipments. Only shipments whose
+ * row says provider = 'shiprocket' ever reach this module (lib/shipping/registry.ts).
+ * There is no fallback: a Shiprocket failure is never retried with Delhivery.
  *
  * Booking follows the documented sequence, one API call per step:
  *   1. payload built + validated locally (nothing invalid is ever sent)
@@ -61,8 +62,16 @@ async function createShipment(input: CreateShipmentInput): Promise<CreateShipmen
     dimensionsCm: input.dimensionsCm,
   });
   if (!svc.ok) return fail(svc.error ?? TRANSIENT("Serviceability check failed."), { raw: svc.raw });
-  const courier = chooseCourier(svc.couriers ?? [], svc.recommendedCourierId, cod);
+  const courier = input.courierId
+    ? chooseCourier(svc.couriers ?? [], svc.recommendedCourierId, cod, "fixed", input.courierId)
+    : chooseCourier(svc.couriers ?? [], svc.recommendedCourierId, cod);
   if (!courier) {
+    if (input.courierId) {
+      return fail(
+        PERMANENT(`The chosen courier (#${input.courierId}) can't deliver this parcel to ${input.shipTo.pincode}${cod ? " with cash on delivery" : ""}. Pick another courier.`, "COURIER_UNAVAILABLE"),
+        { raw: svc.raw },
+      );
+    }
     return fail(PERMANENT(`No courier can deliver to ${input.shipTo.pincode}${cod ? " with cash on delivery" : ""}.`, "NOT_SERVICEABLE"), { raw: svc.raw });
   }
 
@@ -83,7 +92,7 @@ async function createShipment(input: CreateShipmentInput): Promise<CreateShipmen
   // is a SUCCESS, not a failure; nothing after it runs: no AWB, courier,
   // label, pickup or manifest (each is refused further down the stack too).
   // A retry finds this order (findExisting / resume) and stops here again.
-  if (orderOnlyMode()) {
+  if (orderOnlyMode() || input.stopAfterOrder) {
     return {
       ok: true,
       refNo: input.orderId,

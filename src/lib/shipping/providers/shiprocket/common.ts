@@ -63,7 +63,9 @@ export async function call<T = Record<string, unknown>>(req: SrRequest): Promise
       error: PERMANENT(
         env.SHIPROCKET_MODE === "live"
           ? "Live Shiprocket calls are not approved in this environment."
-          : "Shiprocket is disabled (SHIPROCKET_MODE=off).",
+          : env.shiprocketMockBlocked
+            ? "SHIPROCKET_MODE=mock is not allowed in production — set SHIPROCKET_MODE=live."
+            : "Shiprocket is disabled (SHIPROCKET_MODE=off).",
         "DISABLED",
       ),
     };

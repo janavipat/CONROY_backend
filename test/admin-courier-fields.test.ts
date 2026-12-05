@@ -37,8 +37,8 @@ test("list + detail: default courier on every order; actual courier per shipment
   assert.equal(list.status, 200);
   const by = new Map((list.body.data as any[]).map((o) => [o.id, o]));
   for (const o of by.values()) {
-    assert.equal(o.defaultProvider, "delhivery");
-    assert.equal(o.defaultProviderLabel, "Delhivery");
+    assert.equal(o.defaultProvider, "shiprocket");
+    assert.equal(o.defaultProviderLabel, "Shiprocket");
   }
   assert.equal(by.get(plain.id).shipment, null);
   assert.deepEqual([by.get(dlv.id).shipment.provider, by.get(dlv.id).shipment.providerLabel], ["delhivery", "Delhivery"]);
@@ -48,7 +48,7 @@ test("list + detail: default courier on every order; actual courier per shipment
 
   const detail = await api(server.url, "GET", `/admin/orders/${sr.id}`, { headers: admin });
   assert.equal(detail.status, 200);
-  assert.equal(detail.body.data.defaultProvider, "delhivery");
+  assert.equal(detail.body.data.defaultProvider, "shiprocket");
   assert.equal(detail.body.data.shipment.provider, "shiprocket");
   assert.equal(outbound.length, 0, "no courier contacted");
 });

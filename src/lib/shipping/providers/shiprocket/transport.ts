@@ -173,7 +173,9 @@ export function getShiprocketMock(): ShiprocketMock {
  */
 export function activeTransport(): SrTransport | null {
   if (override) return override;
-  if (env.SHIPROCKET_MODE === "mock") return getShiprocketMock().transport;
+  // Production never talks to the fake — not even for reads: simulated
+  // tracking or lookups must never reach a real order.
+  if (env.SHIPROCKET_MODE === "mock") return env.shiprocketMockBlocked ? null : getShiprocketMock().transport;
   if (env.SHIPROCKET_MODE === "live" && env.shiprocketLiveApproved) return liveTransport;
   return null;
 }

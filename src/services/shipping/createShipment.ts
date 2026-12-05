@@ -6,6 +6,7 @@ import { buildPackage, deriveSku, type ShipmentPackage } from "../../lib/shippin
 import { isMissingColumnError, writeWithOptionalColumns } from "../../lib/dbCompat.js";
 import { notifyOrderEvent } from "../../lib/orderNotifications.js";
 import { orderOnlyMode } from "../../lib/shipping/providers/shiprocket/index.js";
+import { env } from "../../config/env.js";
 
 /**
  * Delhivery only (production's rule, origin/main createShipment.ts): denim is
@@ -153,9 +154,19 @@ export interface CreateShipmentOptions {
    * Who is asking: "admin" (the admin panel's button) or "auto" (the job
    * worker — checkout's immediate attempt, the cron, the drain). Default
    * "auto". A row recovered from Shiprocket (recovery.ts) is only ever booked
-   * by "admin".
+   * by "admin". For Shiprocket, "auto" stops once the Shiprocket order exists
+   * when SHIPROCKET_AUTO_BOOKING=order (the default); "admin" goes on to the
+   * AWB wherever booking is enabled.
    */
   trigger?: "admin" | "auto";
+  /** Admin only, Shiprocket only: the courier to assign (courier company id). */
+  courierId?: string;
+}
+
+/** Whether a Shiprocket attempt stops once the Shiprocket order exists. */
+function stopsAfterOrder(opts: CreateShipmentOptions): boolean {
+  if (orderOnlyMode()) return true; // live booking switched off: order records only
+  return (opts.trigger ?? "auto") === "auto" && env.SHIPROCKET_AUTO_BOOKING === "order";
 }
 
 /** "waybill" was production's (Delhivery) wording; Shiprocket messages say AWB. */
@@ -240,7 +251,7 @@ export async function createShipmentForOrder(orderId: string, opts: CreateShipme
 
   // Order-only mode: the Shiprocket order already exists — never a second one.
   // (With booking enabled the row is resumed instead: AWB from this order.)
-  if (existing?.provider === "shiprocket" && existing.provider_order_id && existing.stage === "order_created" && orderOnlyMode()) {
+  if (existing?.provider === "shiprocket" && existing.provider_order_id && existing.stage === "order_created" && stopsAfterOrder(opts)) {
     return {
       ok: true,
       message: `Shiprocket order ${existing.provider_order_id} already exists for this order.`,
@@ -302,7 +313,7 @@ export async function createShipmentForOrder(orderId: string, opts: CreateShipme
     // Delhivery keeps working on a database without shipping-v2.sql (as
     // production does): no claim columns → no claim, the booking still runs.
     if (providerName === "delhivery") return await bookDelhivery(order, row, provider, claim === "unmigrated");
-    return await bookShiprocket(order, row, provider);
+    return await bookShiprocket(order, row, provider, opts);
   } catch (err) {
     // Never leave a claim behind on an unexpected error.
     await updateShipment(shipmentId, { stage: "failed", booking_started_at: null });
@@ -489,8 +500,47 @@ interface OrderItemRow {
   hsn?: string | null;
 }
 
+/**
+ * The Shiprocket parcel for an order: its items, their products, and the
+ * packed weight + measured size (package.ts) — or why it can't be shipped.
+ * Never guesses a weight. Shared by booking and the admin courier quote.
+ */
+export async function packageForOrder(order: Record<string, unknown>): Promise<
+  | { ok: true; items: OrderItemRow[]; productByHandle: Map<string, Record<string, unknown>>; pkg: ShipmentPackage }
+  | { ok: false; message: string }
+> {
+  const items = (order.items as OrderItemRow[]) ?? [];
+  if (!items.length) return { ok: false, message: "Order has no items." };
+
+  const handles = [...new Set(items.map((i) => i.product_handle))];
+  const { data: products } = await supabaseAdmin
+    .from("products")
+    .select("handle, title, weight_g, is_shippable, sku")
+    .in("handle", handles);
+  const productByHandle = new Map((products ?? []).map((p) => [p.handle as string, p as Record<string, unknown>]));
+
+  const unknown = items.filter((i) => !productByHandle.has(i.product_handle));
+  if (unknown.length) {
+    return { ok: false, message: `Order contains product(s) no longer in the catalogue: ${unknown.map((i) => i.title).join(", ")} — their weight can't be looked up.` };
+  }
+  const unshippable = items.filter((i) => productByHandle.get(i.product_handle)?.is_shippable === false);
+  if (unshippable.length) return { ok: false, message: `Order contains non-shippable product(s): ${unshippable.map((i) => i.title).join(", ")}.` };
+
+  const packed = buildPackage(
+    items.map((i) => ({ title: i.title, quantity: i.quantity, weightG: productByHandle.get(i.product_handle)?.weight_g as number | null })),
+  );
+  if (!packed.ok) return { ok: false, message: `Package details are incomplete: ${packed.errors.join(" ")}` };
+  return { ok: true, items, productByHandle, pkg: packed.pkg };
+}
+
 /** Shiprocket booking — the multi-step flow (providers/shiprocket). */
-async function bookShiprocket(order: Record<string, unknown>, row: ShipmentRow, provider: ShippingProvider): Promise<CreateShipmentOutcome> {
+async function bookShiprocket(
+  order: Record<string, unknown>,
+  row: ShipmentRow,
+  provider: ShippingProvider,
+  opts: CreateShipmentOptions,
+): Promise<CreateShipmentOutcome> {
+  const stopAfterOrder = stopsAfterOrder(opts);
   const orderId = order.id as string;
   const shipmentId = row.id;
 
@@ -506,7 +556,7 @@ async function bookShiprocket(order: Record<string, unknown>, row: ShipmentRow, 
     if (prior?.waybill) return finalizeBooking(order, row, provider, prior, "Recovered an existing Shiprocket booking");
     // An earlier attempt created the Shiprocket order but never recorded it
     // (lost reply, timeout, killed process): adopt it — never create another.
-    if (prior?.providerOrderId && orderOnlyMode()) {
+    if (prior?.providerOrderId && stopAfterOrder) {
       return finalizeOrderCreated(order, row, provider, { ...prior, stage: "order_created" }, "Recovered the existing Shiprocket order");
     }
     if (prior?.providerOrderId) resume = { providerOrderId: prior.providerOrderId, providerShipmentId: prior.providerShipmentId };
@@ -525,26 +575,9 @@ async function bookShiprocket(order: Record<string, unknown>, row: ShipmentRow, 
     return { ok: false, classification: "permanent", provider: "shiprocket", message };
   };
 
-  const items = (order.items as OrderItemRow[]) ?? [];
-  if (!items.length) return stop("Order has no items.");
-
-  const handles = [...new Set(items.map((i) => i.product_handle))];
-  const { data: products } = await supabaseAdmin
-    .from("products")
-    .select("handle, title, weight_g, is_shippable, sku")
-    .in("handle", handles);
-  const productByHandle = new Map((products ?? []).map((p) => [p.handle as string, p]));
-
-  const unknown = items.filter((i) => !productByHandle.has(i.product_handle));
-  if (unknown.length) return stop(`Order contains product(s) no longer in the catalogue: ${unknown.map((i) => i.title).join(", ")} — their weight can't be looked up.`);
-  const unshippable = items.filter((i) => productByHandle.get(i.product_handle)?.is_shippable === false);
-  if (unshippable.length) return stop(`Order contains non-shippable product(s): ${unshippable.map((i) => i.title).join(", ")}.`);
-
-  const packed = buildPackage(
-    items.map((i) => ({ title: i.title, quantity: i.quantity, weightG: productByHandle.get(i.product_handle)?.weight_g as number | null })),
-  );
-  if (!packed.ok) return stop(`Package details are incomplete: ${packed.errors.join(" ")}`);
-  const pkg = packed.pkg;
+  const packing = await packageForOrder(order);
+  if (!packing.ok) return stop(packing.message);
+  const { items, productByHandle, pkg } = packing;
 
   const subtotal = Number(order.subtotal ?? 0);
   const discount = Number(order.discount ?? 0);
@@ -583,6 +616,8 @@ async function bookShiprocket(order: Record<string, unknown>, row: ShipmentRow, 
     weightG: pkg.weightG,
     dimensionsCm: pkg.dimensionsCm,
     resume,
+    stopAfterOrder,
+    courierId: opts.courierId,
   });
 
   if (!result.ok) {

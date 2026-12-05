@@ -1,9 +1,10 @@
-# Shipping — Delhivery (default) and Shiprocket (dormant)
+# Shipping — Shiprocket (default for new orders) and Delhivery (existing shipments)
 
-Two courier integrations, chosen by configuration:
+Two courier integrations, side by side:
 
-- **New shipments** use `SHIPPING_PROVIDER_DEFAULT` — `delhivery` (the default,
-  also when unset) or `shiprocket`.
+- **New shipments** use `SHIPPING_PROVIDER_DEFAULT` — `shiprocket` (the default,
+  also when unset) or `delhivery` (production's behaviour before this release;
+  the configuration rollback).
 - **An existing shipment** is always handled by the courier on its row
   (`shipments.provider`; missing/unknown = Delhivery) — booking retries,
   tracking, cancellation and webhooks — whatever the default says.
@@ -16,6 +17,20 @@ production's verbatim, one booking call (`POST /api/cmu/create.json`), weight =
 `test/delhivery-equivalence.test.ts` runs production's own code side by side
 with this branch and compares the exact Delhivery requests. With the default,
 Shiprocket is never contacted (`test/shiprocket-dormant.test.ts`).
+
+A shipment's courier never changes by itself, and a Shiprocket failure never
+falls back to Delhivery: the order is kept with a clear error for the admin to
+retry with Shiprocket (`test/dual-courier.test.ts`).
+
+**Automatic step vs admin (Shiprocket).** When a COD order is saved, or a
+prepaid order's payment is verified, the job creates the Shiprocket order
+(`SHIPROCKET_AUTO_BOOKING=order`, the default) and stops. In the admin panel:
+`GET /api/admin/orders/:id/shipment/couriers` lists couriers for the order's
+real parcel (read-only); `POST …/shipment/awb {courierId}` assigns that courier
+and generates the AWB on the SAME Shiprocket order (idempotent: an order with
+an AWB keeps it); then label, pickup, manifest, tracking and cancel. Both
+routes refuse Delhivery shipments (422) — those keep Delhivery's own actions.
+`SHIPROCKET_AUTO_BOOKING=awb` makes the automatic step go on to the AWB.
 
 The rest of this page describes the Shiprocket flow, used only for shipments
 whose provider is `shiprocket`.
@@ -112,6 +127,7 @@ Supply and approve: `SHIPPING_PACKAGING` (bag weight, measured packed sizes), `p
 every product, the Shiprocket pickup-location nickname + PIN code, the API
 user, the webhook token, and whether HSN / GST rate should be sent. Then set
 `SHIPROCKET_MODE=live` and, only when ready to book real parcels,
-`SHIPROCKET_LIVE_BOOKING_ENABLED=true`. Shiprocket books nothing until
-`SHIPPING_PROVIDER_DEFAULT=shiprocket` is set; switching back to `delhivery`
-never strands a shipment (each stays with the courier on its row).
+`SHIPROCKET_LIVE_BOOKING_ENABLED=true`. Shiprocket is the default for new
+orders: until it is configured, keep `SHIPPING_PROVIDER_DEFAULT=delhivery` in
+the deployment, or new orders wait with a "not configured" error. Switching
+between the two never strands a shipment (each stays with the courier on its row).

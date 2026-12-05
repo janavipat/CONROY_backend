@@ -1,4 +1,4 @@
-import "./helpers/env-production-defaults.js";
+import "./helpers/env-delhivery-default.js";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { newWorld, startServer, api, CUSTOMER, type World } from "./helpers/world.js";

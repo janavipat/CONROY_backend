@@ -15,6 +15,8 @@ import {
   regenerateLabelAction,
   generateManifestAction,
   listShipmentRecoveryAction,
+  listCouriersForOrder,
+  assignAwbAction,
   recoverShipmentToDelhiveryAction,
 } from "../controllers/shipping.controller.js";
 import { runShipmentJobs } from "../controllers/jobs.controller.js";
@@ -313,6 +315,8 @@ router.get("/admin/orders/:orderId/shipment/track", asyncHandler(trackShipmentFo
 router.get("/admin/shipping/serviceability", asyncHandler(checkServiceabilityAction));
 router.get("/admin/shipping/recovery", asyncHandler(listShipmentRecoveryAction));
 router.post("/admin/orders/:orderId/shipment/recover-to-delhivery", asyncHandler(recoverShipmentToDelhiveryAction));
+router.get("/admin/orders/:orderId/shipment/couriers", asyncHandler(listCouriersForOrder));
+router.post("/admin/orders/:orderId/shipment/awb", asyncHandler(assignAwbAction));
 router.post("/admin/orders/:orderId/shipment/pickup", asyncHandler(requestPickupAction));
 router.post("/admin/orders/:orderId/shipment/label", asyncHandler(regenerateLabelAction));
 router.post("/admin/orders/:orderId/shipment/manifest", asyncHandler(generateManifestAction));

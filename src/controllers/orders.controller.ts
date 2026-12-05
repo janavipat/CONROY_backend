@@ -7,6 +7,7 @@ import { placeCodOrder } from "../services/orders/checkout.js";
 import { cancelOrderFlow } from "../services/orders/cancel.js";
 import { softDeleteReady } from "../lib/softDelete.js";
 import { ownsRecord } from "../middleware/customerAuth.js";
+import { customerShipmentsFor, customerShipmentWithEvents } from "../services/shipping/customerView.js";
 
 /**
  * POST /api/orders — creates a Cash on Delivery order; prices are resolved
@@ -49,7 +50,12 @@ export async function listOrdersByPhone(req: Request, res: Response) {
   const { data, error } = await query;
   if (error) throw new ApiError(500, error.message);
 
-  res.json({ ok: true, count: data?.length ?? 0, data: data ?? [] });
+  // Each order with its shipment summary (courier, AWB, tracking link) once
+  // the parcel has an AWB; null before that.
+  const rows = (data ?? []) as Record<string, unknown>[];
+  const shipments = await customerShipmentsFor(rows.map((o) => o.id as string));
+  const withShipment = rows.map((o) => ({ ...o, shipment: shipments.get(o.id as string) ?? null }));
+  res.json({ ok: true, count: withShipment.length, data: withShipment });
 }
 
 /**
@@ -87,5 +93,5 @@ export async function getOrder(req: Request, res: Response) {
     throw new ApiError(404, `Order not found: ${id}`);
   }
 
-  res.json({ ok: true, data });
+  res.json({ ok: true, data: { ...data, shipment: await customerShipmentWithEvents(id) } });
 }

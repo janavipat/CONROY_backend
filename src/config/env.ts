@@ -161,13 +161,13 @@ const EnvSchema = z.object({
   ),
 
   // ─── Shipping ──────────────────────────────────────────────────────────
-  // The courier for NEW shipments: delhivery (default — production's courier,
-  // behaviour unchanged) or shiprocket. An existing shipment is always handled
-  // by the courier recorded on its row (shipments.provider), whatever this
-  // says, so switching it never strands a shipment. Empty = unset = delhivery.
+  // The courier for NEW shipments: shiprocket (default, also when unset) or
+  // delhivery. An existing shipment is always handled by the courier recorded
+  // on its row (shipments.provider), whatever this says, so switching it never
+  // moves a shipment. A Shiprocket failure is never retried with Delhivery.
   SHIPPING_PROVIDER_DEFAULT: z.preprocess(
-    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim() : v),
-    z.enum(["delhivery", "shiprocket"]).default("delhivery"),
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim().toLowerCase() : v),
+    z.enum(["delhivery", "shiprocket"]).default("shiprocket"),
   ),
   //
   // SHIPROCKET ONLY — CONROY's plastic-bag packaging, MEASURED (no defaults: a
@@ -215,6 +215,19 @@ const EnvSchema = z.object({
   // recommended | cheapest | fastest | fixed (fixed uses SHIPROCKET_COURIER_ID)
   SHIPROCKET_COURIER_POLICY: z.enum(["recommended", "cheapest", "fastest", "fixed"]).default("recommended"),
   SHIPROCKET_COURIER_ID: z.string().trim().default(""),
+  // What the AUTOMATIC path (COD order saved, prepaid payment verified, jobs,
+  // cron) does with a Shiprocket shipment:
+  //   order (default) — create the Shiprocket order and stop; an admin then
+  //                     picks the courier and generates the AWB, label and
+  //                     pickup from CONROY admin (live: needs
+  //                     SHIPROCKET_LIVE_BOOKING_ENABLED=true).
+  //   awb             — also assign the AWB (SHIPROCKET_COURIER_POLICY), label
+  //                     and pickup automatically, where booking is enabled.
+  // Delhivery bookings are unaffected (one call, as in production).
+  SHIPROCKET_AUTO_BOOKING: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? undefined : typeof v === "string" ? v.trim().toLowerCase() : v),
+    z.enum(["order", "awb"]).default("order"),
+  ),
   // Public tracking page; {awb} is replaced. Unverified — confirm with Shiprocket.
   SHIPROCKET_TRACKING_URL_TEMPLATE: z.string().default("https://shiprocket.co/tracking/{awb}"),
   // Mock mode only: where the fake label/manifest PDFs are served from (this
@@ -292,8 +305,8 @@ if (parsed.data.PAYMENTS_ALLOW_DEMO_CHECKOUT === "true" && parsed.data.NODE_ENV 
 
 const shiprocketMode = parsed.data.SHIPROCKET_MODE;
 const shiprocketIsDefault = parsed.data.SHIPPING_PROVIDER_DEFAULT === "shiprocket";
-// Shiprocket's startup warnings matter only once it books new shipments; with
-// Delhivery as the default (production) it is dormant and stays quiet.
+// Shiprocket's startup warnings matter while it books new shipments (the
+// default); with SHIPPING_PROVIDER_DEFAULT=delhivery it is dormant and quiet.
 if (shiprocketIsDefault && shiprocketMode === "off") {
   console.warn("⚠️  SHIPPING_PROVIDER_DEFAULT=shiprocket but SHIPROCKET_MODE=off — new shipments will fail.\n");
 }

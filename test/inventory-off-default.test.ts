@@ -8,7 +8,9 @@ import { env } from "../src/config/env.js";
 import { inventoryEnforced, reserveOrderStock } from "../src/lib/inventory.js";
 
 /**
- * Stock enforcement is OFF unless INVENTORY_ENFORCEMENT=on. With production's
+ * Stock enforcement is OFF unless INVENTORY_ENFORCEMENT=on. New orders go to
+ * Shiprocket (the default) and the automatic step creates the Shiprocket
+ * order only (SHIPROCKET_AUTO_BOOKING unset → order). With production's
  * configuration no order is refused, held or flagged for stock, and no order
  * ever writes products.stock — whatever the stock figures say (production
  * has products at 0 that are on sale).
@@ -25,8 +27,9 @@ const order = (quantity = 1) =>
     token: w.token(CUSTOMER),
     body: { paymentMethod: "cod", email: SHIP_EMAIL, phone: CUSTOMER, items: [{ ...CART[0], quantity }], shipAddress: SHIP_ADDRESS },
   });
+/** Waits for the automatic step: the Shiprocket order exists (no AWB yet). */
 async function booked(orderId: string) {
-  for (let i = 0; i < 150 && !w.db.rows("shipments").find((s) => s.order_id === orderId)?.waybill; i++) await wait(20);
+  for (let i = 0; i < 150 && !w.db.rows("shipments").find((s) => s.order_id === orderId)?.provider_order_id; i++) await wait(20);
   return w.db.rows("shipments").find((s) => s.order_id === orderId);
 }
 
@@ -49,14 +52,15 @@ test("off: reserveOrderStock makes no database call and reports unmanaged", asyn
   assert.deepEqual(r, { ok: true, unmanaged: true });
 });
 
-test("off: COD order for a product at stock 0 is accepted, booked with Delhivery, stock stays 0", async () => {
+test("off: COD order for a product at stock 0 is accepted, Shiprocket order created, stock stays 0", async () => {
   product().stock = 0;
   const res = await order();
   assert.equal(res.status, 201, JSON.stringify(res.body));
   const id = res.body.data.id as string;
   const s = await booked(id);
-  assert.equal(s?.provider, "delhivery");
-  assert.ok(s?.waybill);
+  assert.equal(s?.provider, "shiprocket");
+  assert.ok(s?.provider_order_id);
+  assert.equal(s?.waybill ?? null, null, "automatic step stops at the Shiprocket order");
   assert.equal(product().stock, 0);
   assert.equal(w.db.rows("orders").find((o) => o.id === id)?.stock_reserved_at ?? null, null);
 });
@@ -69,7 +73,7 @@ test("off: quantity above the stock figure is accepted; stock is not written", a
   assert.equal(product().stock, 3);
 });
 
-test("off: prepaid at stock 0 — payment starts, order kept, no out_of_stock flag, booked; stock unchanged", async () => {
+test("off: prepaid at stock 0 — payment starts, order kept, no out_of_stock flag, Shiprocket order created; stock unchanged", async () => {
   product().stock = 0;
   const start = await api(server.url, "POST", "/payments/razorpay/order", {
     token: w.token(CUSTOMER),
@@ -85,7 +89,7 @@ test("off: prepaid at stock 0 — payment starts, order kept, no out_of_stock fl
   assert.ok(v.status < 300, JSON.stringify(v.body));
   const o = w.db.rows("orders")[0];
   const s = await booked(o.id as string);
-  assert.equal(s?.provider, "delhivery");
+  assert.equal(s?.provider, "shiprocket");
   assert.equal(w.db.rows("payment_anomalies").filter((a) => a.kind === "out_of_stock").length, 0);
   assert.equal(product().stock, 0);
 });
@@ -99,7 +103,7 @@ test("off: cancelling an order gives back nothing (none was reserved); stock unc
   const c = await api(server.url, "PATCH", `/orders/${id}/cancel`, { token: w.token(CUSTOMER), body: { reason: "Changed my mind", phone: CUSTOMER } });
   assert.equal(c.status, 200, JSON.stringify(c.body));
   assert.equal(product().stock, 10);
-  assert.deepEqual(requestsTo(SHIPROCKET_HOST), []);
+  assert.deepEqual(requestsTo(SHIPROCKET_HOST), [], "Shiprocket is the in-process mock here");
   assert.deepEqual(blocked, []);
-  assert.ok(dl.requests().length > 0);
+  assert.deepEqual(dl.requests(), [], "new orders never reach Delhivery");
 });

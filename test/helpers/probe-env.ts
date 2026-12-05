@@ -20,5 +20,6 @@ console.log(
       shiprocketMode: env.SHIPROCKET_MODE,
       whatsapp: env.whatsappDelivery,
       provider: env.SHIPPING_PROVIDER_DEFAULT,
+      autoBooking: env.SHIPROCKET_AUTO_BOOKING,
     }),
 );
