@@ -151,7 +151,7 @@ release on production's un-migrated schema and with nothing configured.
   - `SHIPROCKET_MODE=live`
   - API user, `SHIPROCKET_PICKUP_LOCATION`, `SHIPROCKET_PICKUP_PINCODE`
   - `SHIPROCKET_WEBHOOK_TOKEN`
-  - `CUSTOMER_SESSION_SECRET`
+  - `CUSTOMER_SESSION_SECRET`, `CUSTOMER_AUTH_MODE=enforce` (customer order, address and return reads need a signed session)
 - Still unset, on purpose:
   - `SHIPPING_PROVIDER_DEFAULT`, so new orders use Delhivery;
   - `SHIPROCKET_LIVE_ORDER_CREATE_ENABLED`, `SHIPROCKET_LIVE_BOOKING_ENABLED`, `SHIPROCKET_PICKUP_ENABLED`: no automatic Shiprocket order, AWB or pickup;
