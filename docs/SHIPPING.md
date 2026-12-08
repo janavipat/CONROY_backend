@@ -143,3 +143,16 @@ ordered bundle `supabase/launch/2026-12-05-dual-courier-migrations.sql`
 (one transaction, idempotent, verified on a backup copy) in the Supabase SQL
 editor, after a fresh backup. `test/launch-defaults.test.ts` covers the
 release on production's un-migrated schema and with nothing configured.
+
+## Production status (2026-12-09)
+
+- The migration bundle is applied to production (2026-12-06; read-only verification 27/27).
+- Production backend variables now set:
+  - `SHIPROCKET_MODE=live`
+  - API user, `SHIPROCKET_PICKUP_LOCATION`, `SHIPROCKET_PICKUP_PINCODE`
+  - `SHIPROCKET_WEBHOOK_TOKEN`
+  - `CUSTOMER_SESSION_SECRET`
+- Still unset, on purpose:
+  - `SHIPPING_PROVIDER_DEFAULT`, so new orders use Delhivery;
+  - `SHIPROCKET_LIVE_ORDER_CREATE_ENABLED`, `SHIPROCKET_LIVE_BOOKING_ENABLED`, `SHIPROCKET_PICKUP_ENABLED`: no automatic Shiprocket order, AWB or pickup;
+  - `SHIPPING_PACKAGING`, and `products.weight_g` for every product: not measured yet.
