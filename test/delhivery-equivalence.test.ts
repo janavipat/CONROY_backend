@@ -93,9 +93,12 @@ function fresh(): void {
   dl = new DelhiveryStub().install();
 }
 
+/** Production before the dual-courier release went live (fixtures were copied from it). */
+const PRE_RELEASE_PRODUCTION = "312e740";
+
 function gitShow(path: string): string | null {
   try {
-    return execFileSync("git", ["show", `origin/main:${path}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\r\n/g, "\n");
+    return execFileSync("git", ["show", `${PRE_RELEASE_PRODUCTION}:${path}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\r\n/g, "\n");
   } catch {
     return null;
   }
@@ -205,7 +208,7 @@ test("fixtures are production's code verbatim; Delhivery API files ship unchange
     return;
   }
   for (const p of VERBATIM) {
-    assert.equal(read(`${FIXTURE_ROOT}/${p}`), gitShow(p), `${FIXTURE_ROOT}/${p} must equal origin/main:${p}`);
+    assert.equal(read(`${FIXTURE_ROOT}/${p}`), gitShow(p), `${FIXTURE_ROOT}/${p} must equal ${PRE_RELEASE_PRODUCTION}:${p}`);
   }
   for (const [p, importLine] of Object.entries(SHIPPED_UNCHANGED)) {
     const prod = gitShow(p)!;

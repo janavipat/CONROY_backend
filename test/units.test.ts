@@ -88,6 +88,49 @@ test("package: missing product weight is reported by name — never defaulted", 
   assert.match(r.ok ? "" : r.errors.join(" "), /weight .* not set for: Linen, Twill/);
 });
 
+test("package: explicit fallbackItemWeightG declares unweighed products at that weight, and names them", () => {
+  const cfg = parsePackagingConfig(
+    JSON.stringify({
+      bagWeightG: 0,
+      fallbackItemWeightG: 650,
+      parcels: { "1": { lengthCm: 35, breadthCm: 28, heightCm: 5 }, "3": { lengthCm: 35, breadthCm: 28, heightCm: 15 } },
+    }),
+  );
+  assert.deepEqual(cfg.errors, []);
+  assert.equal(cfg.bagWeightG, 0);
+  assert.equal(cfg.fallbackItemWeightG, 650);
+
+  const one = buildPackage([{ title: "Ivory Linen", quantity: 1, weightG: null }], cfg);
+  assert.ok(one.ok);
+  assert.equal(one.pkg.weightG, 650);
+  assert.equal(one.pkg.packagingWeightG, 0);
+  assert.deepEqual(one.pkg.dimensionsCm, { length: 35, breadth: 28, height: 5 });
+  assert.deepEqual(one.pkg.fallbackWeightTitles, ["Ivory Linen"]);
+
+  // A real weight always wins over the fallback; each item still counts on its own.
+  const mixed = buildPackage(
+    [
+      { title: "Ivory Linen", quantity: 2, weightG: null },
+      { title: "Denim", quantity: 1, weightG: 700 },
+    ],
+    cfg,
+  );
+  assert.ok(mixed.ok);
+  assert.deepEqual(mixed.pkg.lines.map((l) => [l.title, l.unitWeightG, l.productWeightG, l.bags]), [
+    ["Ivory Linen", 650, 1300, 2],
+    ["Denim", 700, 700, 1],
+  ]);
+  assert.equal(mixed.pkg.weightG, 2000);
+  assert.equal(mixed.pkg.bags, 3);
+  assert.deepEqual(mixed.pkg.fallbackWeightTitles, ["Ivory Linen"]);
+
+  const weighed = buildPackage([{ title: "Denim", quantity: 1, weightG: 700 }], cfg);
+  assert.ok(weighed.ok);
+  assert.deepEqual(weighed.pkg.fallbackWeightTitles, []);
+
+  assert.match(parsePackagingConfig(JSON.stringify({ fallbackItemWeightG: 0 })).errors[0], /fallbackItemWeightG must be/);
+});
+
 test("package: missing bag weight, missing measured size for N bags, invalid config — all refused, nothing invented", () => {
   const none = buildPackage([{ title: "Linen", quantity: 1, weightG: 450 }], parsePackagingConfig(""));
   assert.equal(none.ok, false);

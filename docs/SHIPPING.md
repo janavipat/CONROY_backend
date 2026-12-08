@@ -147,12 +147,13 @@ release on production's un-migrated schema and with nothing configured.
 ## Production status (2026-12-09)
 
 - The migration bundle is applied to production (2026-12-06; read-only verification 27/27).
-- Production backend variables now set:
-  - `SHIPROCKET_MODE=live`
-  - API user, `SHIPROCKET_PICKUP_LOCATION`, `SHIPROCKET_PICKUP_PINCODE`
-  - `SHIPROCKET_WEBHOOK_TOKEN`
-  - `CUSTOMER_SESSION_SECRET`, `CUSTOMER_AUTH_MODE=enforce` (customer order, address and return reads need a signed session)
-- Still unset, on purpose:
-  - `SHIPPING_PROVIDER_DEFAULT`, so new orders use Delhivery;
-  - `SHIPROCKET_LIVE_ORDER_CREATE_ENABLED`, `SHIPROCKET_LIVE_BOOKING_ENABLED`, `SHIPROCKET_PICKUP_ENABLED`: no automatic Shiprocket order, AWB or pickup;
-  - `SHIPPING_PACKAGING`, and `products.weight_g` for every product: not measured yet.
+- New orders go to Shiprocket:
+  - `SHIPPING_PROVIDER_DEFAULT=shiprocket`, `SHIPROCKET_MODE=live`;
+  - `SHIPROCKET_LIVE_ORDER_CREATE_ENABLED=true` with `SHIPROCKET_AUTO_BOOKING=order`: the Shiprocket order record only.
+- `SHIPROCKET_LIVE_BOOKING_ENABLED=false` and `SHIPROCKET_PICKUP_ENABLED=false`: no automatic AWB, label, pickup or manifest. An admin assigns the courier/AWB from the order page.
+- Existing shipments keep the courier on their row. Delhivery history is untouched.
+- Packaging (`SHIPPING_PACKAGING`): poly mailers, one per item. 35 × 28 × 5 cm per bag; N bags travel as one parcel 35 × 28 × 5N cm (configured for 1–5). These are operational defaults, not measured sizes.
+  - `bagWeightG: 0`: the per-item fallback already stands for a packed item.
+  - `fallbackItemWeightG: 650`: production's existing Delhivery rule, used for every product without `products.weight_g`, logged per order.
+- Record real weights in `products.weight_g` to replace the fallback. A real weight always wins.
+- Customer auth: `CUSTOMER_SESSION_SECRET` with `CUSTOMER_AUTH_MODE=enforce`.

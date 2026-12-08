@@ -530,6 +530,12 @@ export async function packageForOrder(order: Record<string, unknown>): Promise<
     items.map((i) => ({ title: i.title, quantity: i.quantity, weightG: productByHandle.get(i.product_handle)?.weight_g as number | null })),
   );
   if (!packed.ok) return { ok: false, message: `Package details are incomplete: ${packed.errors.join(" ")}` };
+  if (packed.pkg.fallbackWeightTitles.length) {
+    console.warn(
+      `[shipping] order ${String(order.id ?? "").slice(0, 8)}: no products.weight_g for ${packed.pkg.fallbackWeightTitles.join(", ")} — ` +
+        `declared at the configured fallback weight per unit (SHIPPING_PACKAGING.fallbackItemWeightG).`,
+    );
+  }
   return { ok: true, items, productByHandle, pkg: packed.pkg };
 }
 

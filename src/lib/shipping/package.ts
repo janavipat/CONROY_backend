@@ -22,6 +22,12 @@ import { env } from "../../config/env.js";
  * Anything missing — a product's weight, the bag weight, the measured size
  * for this many bags — stops the booking with an error naming exactly what to
  * set. A courier is never sent an invented weight or size.
+ *
+ * One explicit, operator-chosen exception: SHIPPING_PACKAGING.fallbackItemWeightG.
+ * When it is configured, an item whose product has no weight_g is declared at
+ * that weight per unit (the same 650 g rule production already applies to
+ * Delhivery in createShipment.ts), and the package lists those products in
+ * fallbackWeightTitles so every use is visible. Unset, nothing is defaulted.
  */
 
 /**
@@ -47,8 +53,10 @@ export interface PackageDimensionsCm {
 
 /** CONROY's packaging (SHIPPING_PACKAGING), measured — never inferred. */
 export interface PackagingConfig {
-  /** Weight of ONE empty plastic bag, grams. */
+  /** Weight of ONE empty plastic bag, grams (0 = already included in the item weight). */
   bagWeightG: number | null;
+  /** Per-unit weight declared for a product with no weight_g; null = refuse instead. */
+  fallbackItemWeightG: number | null;
   /** Measured outer size of the packed parcel, by number of bags in it. */
   parcels: Record<number, PackageDimensionsCm>;
   errors: string[];
@@ -77,6 +85,8 @@ export interface ShipmentPackage {
   boxCode: string;
   units: number;
   lines: PackageLineBreakdown[];
+  /** Products declared at fallbackItemWeightG because they have no weight_g. */
+  fallbackWeightTitles: string[];
 }
 
 export interface PackageLine {
@@ -97,7 +107,7 @@ const MIN_SIDE_CM = 0.5;
  * Every invalid part is reported, not skipped.
  */
 export function parsePackagingConfig(raw: string = env.SHIPPING_PACKAGING): PackagingConfig {
-  const empty: PackagingConfig = { bagWeightG: null, parcels: {}, errors: [] };
+  const empty: PackagingConfig = { bagWeightG: null, fallbackItemWeightG: null, parcels: {}, errors: [] };
   if (!raw.trim()) return empty;
   let value: unknown;
   try {
@@ -108,13 +118,19 @@ export function parsePackagingConfig(raw: string = env.SHIPPING_PACKAGING): Pack
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return { ...empty, errors: ['SHIPPING_PACKAGING must be an object: {"bagWeightG": …, "parcels": {"1": {…}}}.'] };
   }
-  const v = value as { bagWeightG?: unknown; parcels?: unknown };
+  const v = value as { bagWeightG?: unknown; fallbackItemWeightG?: unknown; parcels?: unknown };
   const errors: string[] = [];
 
   let bagWeightG: number | null = null;
   if (v.bagWeightG !== undefined && v.bagWeightG !== null) {
-    if (typeof v.bagWeightG === "number" && v.bagWeightG > 0) bagWeightG = v.bagWeightG;
-    else errors.push("SHIPPING_PACKAGING.bagWeightG must be a number of grams above 0.");
+    if (typeof v.bagWeightG === "number" && v.bagWeightG >= 0) bagWeightG = v.bagWeightG;
+    else errors.push("SHIPPING_PACKAGING.bagWeightG must be a number of grams, 0 or more.");
+  }
+
+  let fallbackItemWeightG: number | null = null;
+  if (v.fallbackItemWeightG !== undefined && v.fallbackItemWeightG !== null) {
+    if (typeof v.fallbackItemWeightG === "number" && v.fallbackItemWeightG > 0) fallbackItemWeightG = v.fallbackItemWeightG;
+    else errors.push("SHIPPING_PACKAGING.fallbackItemWeightG must be a number of grams above 0.");
   }
 
   const parcels: Record<number, PackageDimensionsCm> = {};
@@ -137,7 +153,7 @@ export function parsePackagingConfig(raw: string = env.SHIPPING_PACKAGING): Pack
       }
     }
   }
-  return { bagWeightG, parcels, errors };
+  return { bagWeightG, fallbackItemWeightG, parcels, errors };
 }
 
 /** One bag per item — the client's packaging rule. */
@@ -157,8 +173,10 @@ export function buildPackage(lines: PackageLine[], config: PackagingConfig = par
   const badQty = lines.filter((l) => !Number.isInteger(l.quantity) || l.quantity < 1);
   if (badQty.length) errors.push(`Invalid quantity for: ${badQty.map((l) => l.title).join(", ")}.`);
 
-  const unweighed = lines.filter((l) => !(typeof l.weightG === "number" && l.weightG > 0));
-  if (unweighed.length) {
+  const weighed = (l: PackageLine) => typeof l.weightG === "number" && l.weightG > 0;
+  const unweighed = lines.filter((l) => !weighed(l));
+  const fallbackG = config.fallbackItemWeightG;
+  if (unweighed.length && fallbackG === null) {
     errors.push(`Product weight (products.weight_g) is not set for: ${[...new Set(unweighed.map((l) => l.title))].join(", ")}.`);
   }
   if (config.bagWeightG === null && !config.errors.length) {
@@ -179,13 +197,14 @@ export function buildPackage(lines: PackageLine[], config: PackagingConfig = par
   if (errors.length || !dims || config.bagWeightG === null) return { ok: false, errors };
 
   const bagG = config.bagWeightG;
+  const unitWeight = (l: PackageLine) => (weighed(l) ? (l.weightG as number) : (fallbackG as number));
   const breakdown: PackageLineBreakdown[] = lines.map((l) => {
     const lineBags = bagsFor(l.quantity);
     return {
       title: l.title,
       quantity: l.quantity,
-      unitWeightG: l.weightG as number,
-      productWeightG: (l.weightG as number) * l.quantity,
+      unitWeightG: unitWeight(l),
+      productWeightG: unitWeight(l) * l.quantity,
       bags: lineBags,
       packagingWeightG: bagG * lineBags,
     };
@@ -203,6 +222,7 @@ export function buildPackage(lines: PackageLine[], config: PackagingConfig = par
       boxCode: `poly-bag×${bags}`,
       units,
       lines: breakdown,
+      fallbackWeightTitles: [...new Set(unweighed.map((l) => l.title))],
     },
   };
 }
