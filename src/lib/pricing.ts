@@ -5,6 +5,8 @@ import { notifyOrderEvent } from "./orderNotifications.js";
 import { writeWithOptionalColumns, isMissingColumnError } from "./dbCompat.js";
 import { reserveOrderStock, shortfallMessage, type StockShortfall } from "./inventory.js";
 import { deriveSku } from "./shipping/package.js";
+import { defaultProviderName, rowProviderName } from "./shipping/registry.js";
+import type { ProviderName } from "./shipping/provider.js";
 
 /**
  * How long checkout will wait for the courier before handing the shipment
@@ -307,5 +309,25 @@ export async function confirmOrderFulfilment(
     fireShipmentJobNow(order.id),
     new Promise((resolve) => setTimeout(resolve, waitMs)),
   ]);
+  // Delhivery orders are confirmed here, as production always did. A
+  // Shiprocket order is confirmed only once Shiprocket has accepted it
+  // (createShipment.ts → finalizeOrderCreated / finalizeBooking), so a
+  // refused Shiprocket order never tells the customer it is confirmed.
+  if ((await shipmentProviderFor(order.id)) === "shiprocket") return;
   void notifyOrderEvent("order_confirmed", order);
+}
+
+/**
+ * The courier this order's shipment is (or will be) booked with: the row's
+ * recorded provider, else the default for new shipments. Never throws — on a
+ * read error it falls back to the default.
+ */
+export async function shipmentProviderFor(orderId: string): Promise<ProviderName> {
+  try {
+    const { data } = await supabaseAdmin.from("shipments").select("provider").eq("order_id", orderId).maybeSingle();
+    if (data?.provider) return rowProviderName(data);
+  } catch {
+    /* fall through to the default */
+  }
+  return defaultProviderName();
 }

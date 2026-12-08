@@ -479,6 +479,10 @@ async function bookDelhivery(
   // The customer's "it's on the way" message, with the tracking number —
   // production's one notification for a Delhivery booking.
   void notifyOrderEvent("order_shipped", orderId, { waybill });
+  // A row an admin moved here from Shiprocket was never confirmed at checkout
+  // (Shiprocket orders are confirmed by Shiprocket's acceptance): confirm it
+  // now. Ordinary Delhivery orders were confirmed at checkout — unchanged.
+  if (row.recovered_from) void notifyOrderEvent("order_confirmed", orderId);
 
   return {
     ok: true,
@@ -710,6 +714,12 @@ async function finalizeOrderCreated(
     };
   }
 
+  // The customer's order confirmation — sent only now that Shiprocket has
+  // accepted the order (pricing.ts holds it back for Shiprocket orders).
+  // At most once per order: an admin retry or a recovered order finds the
+  // earlier send in whatsapp_notifications and sends nothing.
+  void notifyOrderEvent("order_confirmed", orderId);
+
   return {
     ok: true,
     provider: "shiprocket",
@@ -833,6 +843,7 @@ async function finalizeBooking(
   // approved "shipped" template — its AWB and tracking link. Each event is
   // sent at most once per order (orderNotifications.ts).
   const tracking = { waybill, courierName: result.courierName ?? null, trackingUrl: result.trackingUrl ?? provider.trackingUrl(waybill) ?? null };
+  void notifyOrderEvent("order_confirmed", orderId); // no-op if already sent at order creation
   void notifyOrderEvent("shipment_created", orderId, tracking);
   void notifyOrderEvent("order_shipped", orderId, tracking);
 

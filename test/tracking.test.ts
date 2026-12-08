@@ -189,7 +189,8 @@ test("WhatsApp: every moment simulated once, to the right customer, with order, 
   const log = notifications();
   assert.deepEqual(
     log.map((n) => n.event).sort(),
-    ["order_delivered", "order_in_transit", "order_out_for_delivery", "order_picked_up", "order_shipped", "shipment_created"],
+    // order_confirmed: a Shiprocket order is confirmed once Shiprocket accepts it.
+    ["order_confirmed", "order_delivered", "order_in_transit", "order_out_for_delivery", "order_picked_up", "order_shipped", "shipment_created"],
     "one per moment, no duplicates",
   );
   assert.ok(log.every((n) => n.status === "simulated"));
