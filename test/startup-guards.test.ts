@@ -119,6 +119,17 @@ test("live outside production is refused unless explicitly approved", () => {
   assert.equal(approved.out.live, true);
 });
 
+test("Vercel Production approves live Shiprocket even with a non-production NODE_ENV; Preview does not; nothing else changes", () => {
+  const base = { NODE_ENV: "development", SHIPROCKET_MODE: "live", SHIPROCKET_LIVE_ORDER_CREATE_ENABLED: "true" };
+  const prod = probe({ ...base, VERCEL_ENV: "production" });
+  assert.equal(prod.code, 0, prod.stderr);
+  assert.equal(prod.out.liveApproved, true);
+  assert.equal(prod.out.live, false, "AWB booking still needs SHIPROCKET_LIVE_BOOKING_ENABLED");
+  assert.equal(prod.out.whatsapp, "simulate", "WhatsApp default is still keyed off NODE_ENV");
+  const preview = probe({ ...base, VERCEL_ENV: "preview" });
+  assert.equal(preview.out.liveApproved, false);
+});
+
 test("production live needs the booking switch; pickup runs only on opt-in", () => {
   const r = probe({ NODE_ENV: "production", CUSTOMER_AUTH_MODE: "soft", SHIPROCKET_MODE: "live", WHATSAPP_DELIVERY: "live" });
   assert.equal(r.code, 0, r.stderr);

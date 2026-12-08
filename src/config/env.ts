@@ -330,7 +330,13 @@ if (shiprocketIsDefault && shiprocketMode === "off") {
 if (isProduction && shiprocketIsDefault && shiprocketMode === "mock") {
   console.error("❌ SHIPROCKET_MODE=mock in production — shipment booking is refused. Set SHIPROCKET_MODE=live (and SHIPROCKET_LIVE_BOOKING_ENABLED=true) to ship.\n");
 }
-const shiprocketLiveApprovedHere = isProduction || parsed.data.SHIPROCKET_NONPROD_LIVE_APPROVED === "true";
+// Vercel's Production deployment is production for Shiprocket even when the
+// project's NODE_ENV variable says otherwise (it does on CONROY's project).
+// Scoped to this approval only: OTP, WhatsApp and the other guards still key
+// off NODE_ENV. Preview deployments stay refused.
+const onVercelProduction = process.env.VERCEL_ENV === "production";
+const shiprocketLiveApprovedHere =
+  isProduction || onVercelProduction || parsed.data.SHIPROCKET_NONPROD_LIVE_APPROVED === "true";
 if (shiprocketIsDefault && shiprocketMode === "live" && !shiprocketLiveApprovedHere) {
   console.warn("⚠️  SHIPROCKET_MODE=live outside production without SHIPROCKET_NONPROD_LIVE_APPROVED=true — every Shiprocket call is refused.\n");
 }
